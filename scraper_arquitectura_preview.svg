@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1960" viewBox="0 0 1500 1960" font-family="Segoe UI, sans-serif">
+<rect width="1500" height="1960" fill="#ffffff"/>
+<defs><marker id="ah" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L9,3 L0,6 z" fill="#6b7280"/></marker></defs>
+<text x="60" y="74.0" font-size="34" fill="#1e1e1e" text-anchor="start">Scraper Bet365 — Flujo de datos</text>
+<text x="60" y="106.0" font-size="14" fill="#6b7280" text-anchor="start">El HTML crudo es un punto de control intermedio · solo las cuotas son salida final</text>
+<rect x="540" y="790" width="420" height="870" rx="8" fill="#f0fdff" stroke="#a5f3fc" stroke-width="2"/>
+<text x="560" y="818.0" font-size="12" fill="#0891b2" text-anchor="start">NÚCLEO COMPARTIDO</text>
+<rect x="60" y="150" width="6" height="26" rx="8" fill="#2563eb" stroke="#2563eb" stroke-width="2"/>
+<text x="78" y="166.0" font-size="20" fill="#1e1e1e" text-anchor="start">01  Entrada</text>
+<text x="560" y="165.0" font-size="13" fill="#9ca3af" text-anchor="start">un único punto de arranque</text>
+<rect x="600" y="185" width="300" height="100" rx="8" fill="#e8f0fe" stroke="#2563eb" stroke-width="2"/>
+<text x="750.0" y="214.0" font-size="14" fill="#1e1e1e" text-anchor="middle">__main__.py — CLI</text>
+<text x="750.0" y="231.5" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="750.0" y="249.0" font-size="14" fill="#1e1e1e" text-anchor="middle">argparse: --format, --html-file,</text>
+<text x="750.0" y="266.5" font-size="14" fill="#1e1e1e" text-anchor="middle">--single-tab, --headed</text>
+<rect x="60" y="345" width="6" height="26" rx="8" fill="#2563eb" stroke="#2563eb" stroke-width="2"/>
+<text x="78" y="361.0" font-size="20" fill="#1e1e1e" text-anchor="start">02  Captura</text>
+<text x="560" y="360.0" font-size="13" fill="#9ca3af" text-anchor="start">dos caminos, mismo contrato</text>
+<rect x="180" y="380" width="300" height="140" rx="8" fill="#e8f0fe" stroke="#2563eb" stroke-width="2"/>
+<text x="330.0" y="411.5" font-size="14" fill="#1e1e1e" text-anchor="middle">scraper.py — en vivo</text>
+<text x="330.0" y="429.0" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="330.0" y="446.5" font-size="14" fill="#1e1e1e" text-anchor="middle">Playwright, una sola sesión.</text>
+<text x="330.0" y="464.0" font-size="14" fill="#1e1e1e" text-anchor="middle">Recorre cada pestaña de</text>
+<text x="330.0" y="481.5" font-size="14" fill="#1e1e1e" text-anchor="middle">deporte una vez y combina</text>
+<text x="330.0" y="499.0" font-size="14" fill="#1e1e1e" text-anchor="middle">los pods capturados.</text>
+<rect x="1020" y="380" width="300" height="140" rx="8" fill="#e8f0fe" stroke="#2563eb" stroke-width="2"/>
+<text x="1170.0" y="411.5" font-size="14" fill="#1e1e1e" text-anchor="middle">offline.py — sin red</text>
+<text x="1170.0" y="429.0" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="1170.0" y="446.5" font-size="14" fill="#1e1e1e" text-anchor="middle">Lee un HTML ya guardado.</text>
+<text x="1170.0" y="464.0" font-size="14" fill="#1e1e1e" text-anchor="middle">No lanza navegador.</text>
+<text x="1170.0" y="481.5" font-size="14" fill="#1e1e1e" text-anchor="middle">Mismo parser y mismo</text>
+<text x="1170.0" y="499.0" font-size="14" fill="#1e1e1e" text-anchor="middle">tramo final.</text>
+<rect x="60" y="570" width="6" height="26" rx="8" fill="#2563eb" stroke="#2563eb" stroke-width="2"/>
+<text x="78" y="586.0" font-size="20" fill="#1e1e1e" text-anchor="start">03  Punto de control</text>
+<text x="560" y="585.0" font-size="13" fill="#9ca3af" text-anchor="start">artefacto intermedio, no salida</text>
+<rect x="450" y="605" width="600" height="95" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+<text x="750.0" y="631.5" font-size="14" fill="#1e1e1e" text-anchor="middle">raw/bet365/YYYY-MM-DD/hhmmss-ms.html</text>
+<text x="750.0" y="649.0" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="750.0" y="666.5" font-size="14" fill="#1e1e1e" text-anchor="middle">HTML renderizado tal cual se capturó.</text>
+<text x="750.0" y="684.0" font-size="14" fill="#1e1e1e" text-anchor="middle">Permite reparsear sin volver a pedir la página.</text>
+<rect x="70" y="605" width="360" height="140" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="2" stroke-dasharray="8 5"/>
+<text x="250.0" y="627.75" font-size="14" fill="#1e1e1e" text-anchor="middle">Origen del HTML</text>
+<text x="250.0" y="645.25" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="250.0" y="662.75" font-size="14" fill="#1e1e1e" text-anchor="middle">Bet365 (web)</text>
+<text x="250.0" y="680.25" font-size="14" fill="#1e1e1e" text-anchor="middle">→ Playwright renderiza</text>
+<text x="250.0" y="697.75" font-size="14" fill="#1e1e1e" text-anchor="middle">→ page.locator(...).evaluate()</text>
+<text x="250.0" y="715.25" font-size="14" fill="#1e1e1e" text-anchor="middle">→ variable html   (scraper.py:138)</text>
+<text x="250.0" y="732.75" font-size="14" fill="#1e1e1e" text-anchor="middle">→ save_raw_html() (scraper.py:153)</text>
+<rect x="60" y="810" width="6" height="26" rx="8" fill="#2563eb" stroke="#2563eb" stroke-width="2"/>
+<text x="78" y="826.0" font-size="20" fill="#1e1e1e" text-anchor="start">04  Parseo</text>
+<text x="560" y="825.0" font-size="13" fill="#9ca3af" text-anchor="start">el tipo de mercado lo decide el encabezado</text>
+<rect x="600" y="845" width="300" height="140" rx="8" fill="#cffafe" stroke="#0891b2" stroke-width="2"/>
+<text x="750.0" y="859.0" font-size="14" fill="#1e1e1e" text-anchor="middle">parser.py — parse_homepage_markets</text>
+<text x="750.0" y="876.5" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="750.0" y="894.0" font-size="14" fill="#1e1e1e" text-anchor="middle">Misma fila cpr-07 para todos</text>
+<text x="750.0" y="911.5" font-size="14" fill="#1e1e1e" text-anchor="middle">los mercados. El encabezado</text>
+<text x="750.0" y="929.0" font-size="14" fill="#1e1e1e" text-anchor="middle">decide:</text>
+<text x="750.0" y="946.5" font-size="14" fill="#1e1e1e" text-anchor="middle">1 X 2 → 1X2 (3 cuotas)</text>
+<text x="750.0" y="964.0" font-size="14" fill="#1e1e1e" text-anchor="middle">1 2 → moneyline (2 cuotas)</text>
+<text x="750.0" y="981.5" font-size="14" fill="#1e1e1e" text-anchor="middle">Hándicap → descartar</text>
+<rect x="1020" y="845" width="300" height="140" rx="8" fill="#ecfeff" stroke="#0891b2" stroke-width="2" stroke-dasharray="8 5"/>
+<text x="1170.0" y="859.0" font-size="14" fill="#1e1e1e" text-anchor="middle">resolve_sport()</text>
+<text x="1170.0" y="876.5" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="1170.0" y="894.0" font-size="14" fill="#1e1e1e" text-anchor="middle">54 deportes exactos</text>
+<text x="1170.0" y="911.5" font-size="14" fill="#1e1e1e" text-anchor="middle">+ 26 palabras clave</text>
+<text x="1170.0" y="929.0" font-size="14" fill="#1e1e1e" text-anchor="middle">+ slug de respaldo</text>
+<text x="1170.0" y="946.5" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="1170.0" y="964.0" font-size="14" fill="#1e1e1e" text-anchor="middle">Boxeo, MMA, NFL, fútbol</text>
+<text x="1170.0" y="981.5" font-size="14" fill="#1e1e1e" text-anchor="middle">australiano, balonmano…</text>
+<rect x="60" y="1035" width="6" height="26" rx="8" fill="#2563eb" stroke="#2563eb" stroke-width="2"/>
+<text x="78" y="1051.0" font-size="20" fill="#1e1e1e" text-anchor="start">05  Núcleo compartido</text>
+<text x="560" y="1050.0" font-size="13" fill="#9ca3af" text-anchor="start">una sola ruta de datos</text>
+<rect x="600" y="1070" width="300" height="130" rx="8" fill="#cffafe" stroke="#0891b2" stroke-width="2"/>
+<text x="750.0" y="1096.5" font-size="14" fill="#1e1e1e" text-anchor="middle">pipeline.py</text>
+<text x="750.0" y="1114.0" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="750.0" y="1131.5" font-size="14" fill="#1e1e1e" text-anchor="middle">parse_and_store()</text>
+<text x="750.0" y="1149.0" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="750.0" y="1166.5" font-size="14" fill="#1e1e1e" text-anchor="middle">El tramo común:</text>
+<text x="750.0" y="1184.0" font-size="14" fill="#1e1e1e" text-anchor="middle">parsear → almacenar.</text>
+<rect x="60" y="1245" width="6" height="26" rx="8" fill="#2563eb" stroke="#2563eb" stroke-width="2"/>
+<text x="78" y="1261.0" font-size="20" fill="#1e1e1e" text-anchor="start">06  Modelo</text>
+<text x="560" y="1260.0" font-size="13" fill="#9ca3af" text-anchor="start">formato de salida común</text>
+<rect x="600" y="1280" width="300" height="130" rx="8" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
+<text x="750.0" y="1315.25" font-size="14" fill="#1e1e1e" text-anchor="middle">models.py — Quote</text>
+<text x="750.0" y="1332.75" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="750.0" y="1350.25" font-size="14" fill="#1e1e1e" text-anchor="middle">Dataclass frozen con slots.</text>
+<text x="750.0" y="1367.75" font-size="14" fill="#1e1e1e" text-anchor="middle">Odds en Decimal.</text>
+<text x="750.0" y="1385.25" font-size="14" fill="#1e1e1e" text-anchor="middle">Fecha en UTC ISO 8601.</text>
+<rect x="60" y="1455" width="6" height="26" rx="8" fill="#2563eb" stroke="#2563eb" stroke-width="2"/>
+<text x="78" y="1471.0" font-size="20" fill="#1e1e1e" text-anchor="start">07  Almacenamiento</text>
+<text x="560" y="1470.0" font-size="13" fill="#9ca3af" text-anchor="start">append-only</text>
+<rect x="600" y="1490" width="300" height="130" rx="8" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
+<text x="750.0" y="1525.25" font-size="14" fill="#1e1e1e" text-anchor="middle">storage.py</text>
+<text x="750.0" y="1542.75" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="750.0" y="1560.25" font-size="14" fill="#1e1e1e" text-anchor="middle">append_quotes()</text>
+<text x="750.0" y="1577.75" font-size="14" fill="#1e1e1e" text-anchor="middle">añade JSONL/CSV.</text>
+<text x="750.0" y="1595.25" font-size="14" fill="#1e1e1e" text-anchor="middle">Conserva histórico.</text>
+<rect x="60" y="1665" width="6" height="26" rx="8" fill="#2563eb" stroke="#2563eb" stroke-width="2"/>
+<text x="78" y="1681.0" font-size="20" fill="#1e1e1e" text-anchor="start">08  Salida final</text>
+<text x="560" y="1680.0" font-size="13" fill="#9ca3af" text-anchor="start">único artefacto terminal</text>
+<rect x="600" y="1700" width="300" height="110" rx="8" fill="#ede9fe" stroke="#7c3aed" stroke-width="2"/>
+<text x="750.0" y="1734.0" font-size="14" fill="#1e1e1e" text-anchor="middle">quotes/bet365/</text>
+<text x="750.0" y="1751.5" font-size="14" fill="#1e1e1e" text-anchor="middle">YYYY-MM-DD.jsonl  (o .csv)</text>
+<text x="750.0" y="1769.0" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="750.0" y="1786.5" font-size="14" fill="#1e1e1e" text-anchor="middle">Registros normalizados.</text>
+<rect x="1020" y="1070" width="300" height="130" rx="8" fill="#f3f4f6" stroke="#6b7280" stroke-width="2" stroke-dasharray="8 5"/>
+<text x="1170.0" y="1087.75" font-size="14" fill="#1e1e1e" text-anchor="middle">errors.py</text>
+<text x="1170.0" y="1105.25" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="1170.0" y="1122.75" font-size="14" fill="#1e1e1e" text-anchor="middle">Bet365Error</text>
+<text x="1170.0" y="1140.25" font-size="14" fill="#1e1e1e" text-anchor="middle">Bet365ParseError</text>
+<text x="1170.0" y="1157.75" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="1170.0" y="1175.25" font-size="14" fill="#1e1e1e" text-anchor="middle">Sin dependencias</text>
+<text x="1170.0" y="1192.75" font-size="14" fill="#1e1e1e" text-anchor="middle">circulares.</text>
+<rect x="180" y="1070" width="300" height="130" rx="8" fill="#f3f4f6" stroke="#6b7280" stroke-width="2" stroke-dasharray="8 5"/>
+<text x="330.0" y="1105.25" font-size="14" fill="#1e1e1e" text-anchor="middle">tests/</text>
+<text x="330.0" y="1122.75" font-size="14" fill="#1e1e1e" text-anchor="middle"></text>
+<text x="330.0" y="1140.25" font-size="14" fill="#1e1e1e" text-anchor="middle">Fixtures sintéticos.</text>
+<text x="330.0" y="1157.75" font-size="14" fill="#1e1e1e" text-anchor="middle">19 pruebas offline.</text>
+<text x="330.0" y="1175.25" font-size="14" fill="#1e1e1e" text-anchor="middle">Sin peticiones de red.</text>
+<line x1="750" y1="285" x2="330" y2="380" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="750" y1="285" x2="1170" y2="380" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="330" y1="520" x2="600" y2="605" stroke="#d97706" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="1050" y1="652" x2="1170" y2="520" stroke="#d97706" stroke-width="2" marker-end="url(#ah)" stroke-dasharray="6 4"/>
+<line x1="430" y1="675" x2="450" y2="675" stroke="#d97706" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="750" y1="700" x2="750" y2="845" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="750" y1="985" x2="750" y2="1070" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="750" y1="1200" x2="750" y2="1280" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="750" y1="1410" x2="750" y2="1490" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="750" y1="1620" x2="750" y2="1700" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="900" y1="915" x2="1020" y2="915" stroke="#0891b2" stroke-width="2" marker-end="url(#ah)" stroke-dasharray="6 4"/>
+<line x1="480" y1="1135" x2="600" y2="1135" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)" stroke-dasharray="6 4"/>
+<line x1="900" y1="1135" x2="1020" y2="1135" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)" stroke-dasharray="6 4"/>
+<text x="300" y="557.0" font-size="12" fill="#d97706" text-anchor="start">escribe</text>
+<text x="1080" y="557.0" font-size="12" fill="#d97706" text-anchor="start">lee</text>
+<text x="60" y="1882.0" font-size="12" fill="#9ca3af" text-anchor="start">Herramienta de recolección de solo lectura: no ejecuta apuestas ni automatiza cuentas.</text>
+<text x="60" y="1897.0" font-size="12" fill="#9ca3af" text-anchor="start">Contrastar términos de uso y normativa con fuentes oficiales (DGOJ).</text>
+</svg>

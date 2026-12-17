@@ -1,0 +1,735 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Surebet Scanner — Boceto de plan</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --bg-soft: #111823;
+    --panel: #141c28;
+    --panel-2: #18222f;
+    --line: #24303f;
+    --line-soft: #1c2634;
+    --txt: #e6edf6;
+    --txt-dim: #93a3b8;
+    --txt-faint: #64748b;
+    --accent: #4ade80;
+    --accent-2: #38bdf8;
+    --warn: #fbbf24;
+    --danger: #f87171;
+    --violet: #a78bfa;
+    --radius: 14px;
+    --mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--txt);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    background-image:
+      radial-gradient(900px 500px at 12% -8%, rgba(74, 222, 128, .10), transparent 60%),
+      radial-gradient(800px 460px at 88% 0%, rgba(56, 189, 248, .10), transparent 60%);
+    background-repeat: no-repeat;
+    padding: 40px 24px 80px;
+  }
+
+  .wrap { max-width: 1180px; margin: 0 auto; }
+
+  /* ---------- Header ---------- */
+  header { margin-bottom: 44px; }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    letter-spacing: .14em;
+    text-transform: uppercase;
+    color: var(--accent);
+    border: 1px solid rgba(74, 222, 128, .28);
+    background: rgba(74, 222, 128, .07);
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+
+  .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px rgba(74, 222, 128, .18);
+  }
+
+  h1 {
+    font-size: clamp(30px, 4.4vw, 46px);
+    line-height: 1.08;
+    letter-spacing: -.025em;
+    margin: 18px 0 12px;
+    font-weight: 700;
+  }
+
+  h1 span {
+    background: linear-gradient(100deg, var(--accent), var(--accent-2));
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .lede {
+    color: var(--txt-dim);
+    font-size: 16px;
+    line-height: 1.65;
+    max-width: 720px;
+    margin: 0;
+  }
+
+  /* ---------- Section ---------- */
+  section { margin-top: 52px; }
+
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    margin-bottom: 20px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+
+  .sec-num {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--txt-faint);
+    letter-spacing: .1em;
+  }
+
+  h2 {
+    font-size: 19px;
+    font-weight: 650;
+    letter-spacing: -.01em;
+    margin: 0;
+  }
+
+  .sec-note {
+    margin-left: auto;
+    font-size: 12.5px;
+    color: var(--txt-faint);
+  }
+
+  /* ---------- Flow diagram ---------- */
+  .flow {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 10px;
+    align-items: stretch;
+  }
+
+  .node {
+    position: relative;
+    background: linear-gradient(180deg, var(--panel-2), var(--panel));
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px 14px;
+    min-height: 132px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color .18s, transform .18s;
+  }
+
+  .node:hover { border-color: #33465c; transform: translateY(-2px); }
+
+  .node::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    right: -10px;
+    width: 10px;
+    height: 1px;
+    background: var(--line);
+  }
+
+  .node:last-child::after { display: none; }
+
+  .node .ico {
+    width: 30px; height: 30px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    font-size: 15px;
+    background: rgba(56, 189, 248, .10);
+    border: 1px solid rgba(56, 189, 248, .22);
+  }
+
+  .node.green .ico { background: rgba(74,222,128,.10); border-color: rgba(74,222,128,.24); }
+  .node.violet .ico { background: rgba(167,139,250,.10); border-color: rgba(167,139,250,.24); }
+  .node.warn .ico { background: rgba(251,191,36,.10); border-color: rgba(251,191,36,.24); }
+
+  .node h3 {
+    font-size: 13.5px;
+    margin: 0;
+    font-weight: 650;
+    letter-spacing: -.005em;
+  }
+
+  .node p {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--txt-dim);
+  }
+
+  .tag {
+    margin-top: auto;
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--txt-faint);
+  }
+
+  /* ---------- Phases ---------- */
+  .phases { display: flex; flex-direction: column; gap: 10px; }
+
+  .phase {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+    transition: border-color .18s;
+  }
+
+  .phase[open] { border-color: #33465c; }
+
+  .phase summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 16px 18px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    user-select: none;
+  }
+
+  .phase summary::-webkit-details-marker { display: none; }
+
+  .phase summary:hover { background: rgba(255,255,255,.015); }
+
+  .pnum {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    width: 26px; height: 26px;
+    flex: 0 0 26px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    color: var(--txt-dim);
+  }
+
+  .phase.done .pnum { color: var(--accent); border-color: rgba(74,222,128,.3); background: rgba(74,222,128,.08); }
+  .phase.now .pnum { color: var(--accent-2); border-color: rgba(56,189,248,.35); background: rgba(56,189,248,.10); }
+
+  .ptitle { font-size: 14.5px; font-weight: 600; }
+
+  .pmeta {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 11.5px;
+    color: var(--txt-faint);
+    font-family: var(--mono);
+  }
+
+  .chip {
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--bg-soft);
+    font-size: 10.5px;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+  }
+
+  .chip.g { color: var(--accent); border-color: rgba(74,222,128,.28); background: rgba(74,222,128,.07); }
+  .chip.b { color: var(--accent-2); border-color: rgba(56,189,248,.28); background: rgba(56,189,248,.07); }
+  .chip.y { color: var(--warn); border-color: rgba(251,191,36,.28); background: rgba(251,191,36,.07); }
+  .chip.r { color: var(--danger); border-color: rgba(248,113,113,.28); background: rgba(248,113,113,.07); }
+
+  .pbody {
+    padding: 0 18px 18px 58px;
+    font-size: 13px;
+    line-height: 1.7;
+    color: var(--txt-dim);
+  }
+
+  .pbody ul { margin: 0; padding-left: 18px; }
+  .pbody li { margin-bottom: 6px; }
+  .pbody li::marker { color: var(--txt-faint); }
+  .pbody strong { color: var(--txt); font-weight: 600; }
+
+  .pbody code {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    background: var(--bg-soft);
+    border: 1px solid var(--line-soft);
+    padding: 1px 6px;
+    border-radius: 5px;
+    color: var(--accent-2);
+  }
+
+  .gate {
+    margin-top: 12px;
+    padding: 10px 14px;
+    border-left: 2px solid var(--accent);
+    background: rgba(74,222,128,.05);
+    border-radius: 0 8px 8px 0;
+    font-size: 12.5px;
+    color: var(--txt-dim);
+  }
+
+  .gate b { color: var(--accent); font-weight: 600; }
+
+  /* ---------- Modules grid ---------- */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 12px;
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px;
+  }
+
+  .card h4 {
+    margin: 0 0 4px;
+    font-size: 13.5px;
+    font-weight: 650;
+  }
+
+  .card .path {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--accent-2);
+    margin-bottom: 10px;
+    display: block;
+  }
+
+  .card p {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--txt-dim);
+  }
+
+  /* ---------- Risk table ---------- */
+  .table-wrap {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+
+  thead th {
+    text-align: left;
+    padding: 12px 16px;
+    background: var(--bg-soft);
+    font-size: 11px;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    color: var(--txt-faint);
+    font-weight: 600;
+    border-bottom: 1px solid var(--line);
+  }
+
+  tbody td {
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--line-soft);
+    color: var(--txt-dim);
+    vertical-align: top;
+    line-height: 1.55;
+  }
+
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: rgba(255,255,255,.014); }
+  tbody td:first-child { color: var(--txt); font-weight: 550; }
+
+  /* ---------- Decision ---------- */
+  .decision {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+
+  .box {
+    border-radius: var(--radius);
+    padding: 20px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+  }
+
+  .box.go { border-color: rgba(74,222,128,.28); background: rgba(74,222,128,.045); }
+  .box.no { border-color: rgba(248,113,113,.24); background: rgba(248,113,113,.04); }
+
+  .box h4 {
+    margin: 0 0 12px;
+    font-size: 12px;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    font-weight: 700;
+  }
+
+  .box.go h4 { color: var(--accent); }
+  .box.no h4 { color: var(--danger); }
+
+  .box ul { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.75; color: var(--txt-dim); }
+  .box li::marker { color: var(--txt-faint); }
+
+  /* ---------- Footer ---------- */
+  footer {
+    margin-top: 56px;
+    padding-top: 22px;
+    border-top: 1px solid var(--line-soft);
+    font-size: 12px;
+    color: var(--txt-faint);
+    line-height: 1.7;
+  }
+
+  @media (max-width: 900px) {
+    .flow { grid-template-columns: repeat(2, 1fr); }
+    .node::after { display: none; }
+    .decision { grid-template-columns: 1fr; }
+    .pbody { padding-left: 18px; }
+    .pmeta .chip { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="eyebrow"><span class="dot"></span>Boceto de plan · v0</div>
+    <h1>Surebet Scanner<br><span>de la cuota a la decisión</span></h1>
+    <p class="lede">
+      Objetivo: medir si el arbitraje entre casas con licencia DGOJ deja margen real
+      después de comisiones, límites y latencia. Primero se construye la tubería y se
+      observa sin apostar. La ejecución automática queda fuera del alcance.
+    </p>
+  </header>
+
+  <!-- 01 FLUJO -->
+  <section>
+    <div class="sec-head">
+      <span class="sec-num">01</span>
+      <h2>Flujo de datos</h2>
+      <span class="sec-note">6 etapas · todo local</span>
+    </div>
+
+    <div class="flow">
+      <div class="node">
+        <div class="ico">🏠</div>
+        <h3>Casas</h3>
+        <p>Fuente de cuotas. Empezamos con datos sintéticos; luego una fuente real.</p>
+        <span class="tag">input</span>
+      </div>
+
+      <div class="node">
+        <div class="ico">🧹</div>
+        <h3>Normalizador</h3>
+        <p>Unifica nombres de evento, mercado, selección y formato de cuota.</p>
+        <span class="tag">schema</span>
+      </div>
+
+      <div class="node green">
+        <div class="ico">🔍</div>
+        <h3>Motor de arbitraje</h3>
+        <p>Suma de probabilidades implícitas por mercado. Detecta &lt; 1.0.</p>
+        <span class="tag">core</span>
+      </div>
+
+      <div class="node green">
+        <div class="ico">🧮</div>
+        <h3>Calculadora</h3>
+        <p>Reparto de stake, comisión de exchange, redondeo y límite por casa.</p>
+        <span class="tag">core</span>
+      </div>
+
+      <div class="node violet">
+        <div class="ico">🔔</div>
+        <h3>Alertas</h3>
+        <p>Aviso con margen neto y caducidad. Tú confirmas, el sistema no apuesta.</p>
+        <span class="tag">humano</span>
+      </div>
+
+      <div class="node warn">
+        <div class="ico">📊</div>
+        <h3>Registro</h3>
+        <p>Histórico de oportunidades: duración, margen, si sobrevivió al coste.</p>
+        <span class="tag">evidencia</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 02 FASES -->
+  <section>
+    <div class="sec-head">
+      <span class="sec-num">02</span>
+      <h2>Fases de construcción</h2>
+      <span class="sec-note">cada fase tiene puerta de salida</span>
+    </div>
+
+    <div class="phases">
+
+      <details class="phase now" open>
+        <summary>
+          <span class="pnum">0</span>
+          <span class="ptitle">Fundaciones y modelo de datos</span>
+          <span class="pmeta"><span class="chip b">siguiente</span>~1 sesión</span>
+        </summary>
+        <div class="pbody">
+          <ul>
+            <li>Definir el esquema canónico: <code>Event</code>, <code>Market</code>, <code>Quote</code>, <code>Opportunity</code>.</li>
+            <li>Reglas de normalización de nombres (equipos, mercados, líneas de hándicap).</li>
+            <li>Estructura de proyecto Python con tests desde el minuto uno.</li>
+          </ul>
+          <div class="gate"><b>Puerta:</b> un JSON de ejemplo se parsea a objetos tipados sin ambigüedad.</div>
+        </div>
+      </details>
+
+      <details class="phase">
+        <summary>
+          <span class="pnum">1</span>
+          <span class="ptitle">Calculadora de arbitraje</span>
+          <span class="pmeta"><span class="chip g">núcleo</span>~1 sesión</span>
+        </summary>
+        <div class="pbody">
+          <ul>
+            <li>Probabilidad implícita = <code>1 / cuota</code>; suma por mercado.</li>
+            <li>Reparto de stake proporcional para beneficio igual en todos los resultados.</li>
+            <li>Comisión de exchange (2–5%) restada del retorno, no del stake.</li>
+            <li>Redondeo a céntimos y respeto de límite máximo por casa.</li>
+            <li>Margen neto real = beneficio / capital total inmovilizado.</li>
+          </ul>
+          <div class="gate"><b>Puerta:</b> casos de test con resultado conocido a mano, incluido un caso con comisión que convierte una "surebet" en pérdida.</div>
+        </div>
+      </details>
+
+      <details class="phase">
+        <summary>
+          <span class="pnum">2</span>
+          <span class="ptitle">Escáner con datos sintéticos</span>
+          <span class="pmeta"><span class="chip g">núcleo</span>~1–2 sesiones</span>
+        </summary>
+        <div class="pbody">
+          <ul>
+            <li>Adaptadores de casa con interfaz común: <code>fetch_quotes() -&gt; list[Quote]</code>.</li>
+            <li>Un adaptador <em>mock</em> que genera cuotas realistas con y sin arbitraje.</li>
+            <li>Emparejamiento de eventos entre casas y detección de mercados incompatibles.</li>
+            <li>Salida: lista de oportunidades ordenadas por margen neto.</li>
+          </ul>
+          <div class="gate"><b>Puerta:</b> el escáner encuentra las oportunidades inyectadas y no inventa las que no existen.</div>
+        </div>
+      </details>
+
+      <details class="phase">
+        <summary>
+          <span class="pnum">3</span>
+          <span class="ptitle">Fuente de datos real</span>
+          <span class="pmeta"><span class="chip y">riesgo</span>~2–3 sesiones</span>
+        </summary>
+        <div class="pbody">
+          <ul>
+            <li>Evaluar agregadores de cuotas con cobertura de casas DGOJ antes de escribir código.</li>
+            <li>Revisar condiciones de uso de cada fuente; el scraping directo es frágil y suele incumplirlas.</li>
+            <li>Un solo adaptador real primero, con caché y backoff.</li>
+            <li>Medir latencia real de actualización de cuotas.</li>
+          </ul>
+          <div class="gate"><b>Puerta:</b> una fuente que devuelve cuotas de al menos dos casas con licencia, de forma estable y dentro de sus términos.</div>
+        </div>
+      </details>
+
+      <details class="phase">
+        <summary>
+          <span class="pnum">4</span>
+          <span class="ptitle">Observación sin apostar</span>
+          <span class="pmeta"><span class="chip b">medición</span>2–4 semanas</span>
+        </summary>
+        <div class="pbody">
+          <ul>
+            <li>Registrar cada oportunidad: margen bruto, margen neto, hora, casas implicadas.</li>
+            <li>Medir cuántas siguen vivas a los 5, 30 y 120 segundos.</li>
+            <li>Contar cuántas sobreviven al coste real (comisión, redondeo, límite).</li>
+            <li>Ninguna apuesta. Solo datos.</li>
+          </ul>
+          <div class="gate"><b>Puerta:</b> un informe con la distribución de margen neto y la tasa de supervivencia.</div>
+        </div>
+      </details>
+
+      <details class="phase">
+        <summary>
+          <span class="pnum">5</span>
+          <span class="ptitle">Decisión con números</span>
+          <span class="pmeta"><span class="chip r">go / no-go</span>1 sesión</span>
+        </summary>
+        <div class="pbody">
+          <ul>
+            <li>Comparar beneficio esperado por hora de trabajo frente a alternativas.</li>
+            <li>Estimar capital necesario inmovilizado y riesgo de limitación de cuentas.</li>
+            <li>Consultar el tratamiento fiscal de las ganancias antes de escalar.</li>
+          </ul>
+          <div class="gate"><b>Puerta:</b> seguir o parar, decidido con el informe de la fase 4.</div>
+        </div>
+      </details>
+
+    </div>
+  </section>
+
+  <!-- 03 MODULOS -->
+  <section>
+    <div class="sec-head">
+      <span class="sec-num">03</span>
+      <h2>Módulos previstos</h2>
+      <span class="sec-note">Python · sin dependencias exóticas</span>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h4>Modelo</h4>
+        <span class="path">surebet/models.py</span>
+        <p>Dataclasses tipadas para evento, mercado, cuota y oportunidad. Sin lógica.</p>
+      </div>
+      <div class="card">
+        <h4>Calculadora</h4>
+        <span class="path">surebet/calc.py</span>
+        <p>Probabilidad implícita, reparto de stake, comisión y margen neto. Funciones puras.</p>
+      </div>
+      <div class="card">
+        <h4>Motor</h4>
+        <span class="path">surebet/engine.py</span>
+        <p>Agrupa cuotas por mercado, detecta arbitraje y descarta mercados incompletos.</p>
+      </div>
+      <div class="card">
+        <h4>Adaptadores</h4>
+        <span class="path">surebet/sources/</span>
+        <p>Interfaz común por casa. Un mock primero; los reales entran uno a uno.</p>
+      </div>
+      <div class="card">
+        <h4>Registro</h4>
+        <span class="path">surebet/journal.py</span>
+        <p>Persistencia de oportunidades observadas para el análisis de la fase 4.</p>
+      </div>
+      <div class="card">
+        <h4>CLI</h4>
+        <span class="path">surebet/cli.py</span>
+        <p>Comando para escanear, calcular a mano y volcar el informe de observación.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 04 RIESGOS -->
+  <section>
+    <div class="sec-head">
+      <span class="sec-num">04</span>
+      <h2>Riesgos y límites</h2>
+      <span class="sec-note">lo que puede romper el plan</span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:22%">Riesgo</th>
+            <th style="width:44%">Por qué importa</th>
+            <th style="width:34%">Mitigación</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Limitación de cuentas</td>
+            <td>Las casas toleran el arbitraje pero lo penalizan; las cuentas rentables se limitan pronto.</td>
+            <td>Medir antes de arriesgar cuentas reales. La fase 4 no apuesta.</td>
+          </tr>
+          <tr>
+            <td>Latencia</td>
+            <td>Dos apuestas separadas por segundos rompen el arbitraje: la cuota se movió.</td>
+            <td>Registrar la duración de cada oportunidad y filtrar por umbral mínimo.</td>
+          </tr>
+          <tr>
+            <td>Costes ocultos</td>
+            <td>Comisión de exchange, redondeo y límites máximos se comen márgenes del 1–2%.</td>
+            <td>Margen neto siempre, nunca bruto. Test explícito de surebet que se vuelve pérdida.</td>
+          </tr>
+          <tr>
+            <td>Fuente de datos</td>
+            <td>Rascar webs choca con sus condiciones de uso y se rompe con cada rediseño.</td>
+            <td>Agregador con cobertura DGOJ; revisar términos antes de implementar.</td>
+          </tr>
+          <tr>
+            <td>Ejecución automática</td>
+            <td>No hay API de apuestas abierta; automatizar el navegador es lo más detectable.</td>
+            <td>Fuera de alcance. El sistema avisa, la persona confirma.</td>
+          </tr>
+          <tr>
+            <td>Marco legal y fiscal</td>
+            <td>Solo casas con licencia DGOJ. Las ganancias tributan y las reglas pueden cambiar.</td>
+            <td>Verificar con fuente oficial, no comercial. Consultar fiscalidad antes de escalar.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 05 DECISION -->
+  <section>
+    <div class="sec-head">
+      <span class="sec-num">05</span>
+      <h2>Criterios de decisión</h2>
+      <span class="sec-note">se aplican al cerrar la fase 4</span>
+    </div>
+
+    <div class="decision">
+      <div class="box go">
+        <h4>Merece la pena seguir si…</h4>
+        <ul>
+          <li>Hay oportunidades con margen neto positivo tras comisión y redondeo.</li>
+          <li>Una fracción relevante sobrevive más de 30 segundos.</li>
+          <li>El beneficio esperado por hora supera el coste de oportunidad.</li>
+          <li>El capital inmovilizado es asumible sin tensión.</li>
+        </ul>
+      </div>
+      <div class="box no">
+        <h4>Parar si…</h4>
+        <ul>
+          <li>El margen neto mediano es cero o negativo.</li>
+          <li>Casi todas las oportunidades mueren en segundos.</li>
+          <li>Solo aparecen en mercados de bajo límite o casas que limitan rápido.</li>
+          <li>La única vía de mejora es automatizar la ejecución.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    Boceto de plan, no asesoramiento financiero ni fiscal. Las referencias a legalidad y
+    comisiones deben contrastarse con fuentes oficiales (DGOJ) antes de operar con dinero real.
+    Este documento describe una herramienta de medición: no ejecuta apuestas.
+  </footer>
+
+</div>
+</body>
+</html>

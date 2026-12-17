@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import csv
+import json
+import unittest
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from scrap_providers.bet365.errors import Bet365ParseError
+from scrap_providers.bet365.parser import MARKET_1X2, parse_homepage_markets
+from scrap_providers.bet365.storage import append_quotes
+from scrap_providers.models import Quote
+
+FIXTURE = Path(__file__).parent / "fixtures" / "bet365_home.html"
+CAPTURED_AT = datetime(2026, 12, 17, 16, 21, 43, tzinfo=timezone.utc)
+
+
+def parse_fixture() -> list[Quote]:
+    return parse_homepage_markets(
+        FIXTURE.read_text(encoding="utf-8"),
+        source_url="https://www.bet365.es/#/HO/",
+        captured_at=CAPTURED_AT,
+        raw_file="raw/bet365/test.html",
+    )
+
+
+class Bet365ParserTests(unittest.TestCase):
+    def test_extracts_one_quote_per_selection(self) -> None:
+        quotes = parse_fixture()
+        self.assertEqual(len(quotes), 6)
+        self.assertEqual(quotes[0].competition, "Copa del Rey")
+        self.assertEqual(quotes[0].event_name, "Cádiz v Sporting de Gijón")
+        self.assertEqual(quotes[0].event_date_label, "Jue 17 dic")
+        self.assertEqual(quotes[0].event_time_local, "19:00")
+        self.assertEqual(quotes[0].odds_decimal, Decimal("2.62"))
+        self.assertEqual(quotes[0].market, MARKET_1X2)
+        self.assertEqual([q.selection for q in quotes[:3]], ["home", "draw", "away"])
+        self.assertEqual([q.selection_name for q in quotes[:3]], ["Cádiz", "X", "Sporting de Gijón"])
+        self.assertEqual(len({q.event_name for q in quotes}), 2)
+
+    def test_json_types_and_utc_timestamp(self) -> None:
+        record = parse_fixture()[0].to_dict()
+        self.assertEqual(record["odds_decimal"], "2.62")
+        self.assertEqual(record["captured_at"], "2026-12-17T16:21:43Z")
+        self.assertEqual(record["market"], "1X2")
+        self.assertNotIn("schema_version", record)
+        self.assertNotIn("event_id", record)
+        json.dumps(record)
+
+    def test_rejects_page_without_quotes(self) -> None:
+        with self.assertRaisesRegex(Bet365ParseError, "No result-market quotes"):
+            parse_homepage_markets(
+                "<html><body>Unavailable</body></html>",
+                source_url="https://www.bet365.es/",
+                captured_at=CAPTURED_AT,
+            )
+
+    def test_rejects_partial_or_malformed_event(self) -> None:
+        html = FIXTURE.read_text(encoding="utf-8").replace('data-content="3.20"', 'data-content="bad"')
+        with self.assertRaisesRegex(Bet365ParseError, "Refusing partial extraction"):
+            parse_homepage_markets(
+                html,
+                source_url="https://www.bet365.es/",
+                captured_at=CAPTURED_AT,
+            )
+
+
+class Bet365StorageTests(unittest.TestCase):
+    def test_appends_jsonl_and_csv(self) -> None:
+        quotes = parse_fixture()
+        with TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            jsonl_path = append_quotes(data_dir, quotes, CAPTURED_AT, "jsonl")
+            append_quotes(data_dir, quotes[:1], CAPTURED_AT, "jsonl")
+            lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 7)
+            self.assertEqual(json.loads(lines[0])["selection"], "home")
+
+            csv_path = append_quotes(data_dir, quotes, CAPTURED_AT, "csv")
+            append_quotes(data_dir, quotes[:1], CAPTURED_AT, "csv")
+            with csv_path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 7)
+            self.assertEqual(rows[0]["odds_decimal"], "2.62")
+
+
+if __name__ == "__main__":
+    unittest.main()

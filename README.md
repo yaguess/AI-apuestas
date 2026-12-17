@@ -1,0 +1,49 @@
+# AI-apuestas
+
+Tooling for analysing sports-betting odds: a read-only provider scraper and an
+arbitrage ("surebet") sizing module.
+
+## Contents
+
+| Path | Purpose |
+|---|---|
+| `scrap_providers/` | Read-only scraper that captures and parses public odds pages into JSONL/CSV. See `scrap_providers/README.md`. |
+| `surebet/` | Pure, I/O-free records and math for arbitrage sizing and financial evaluation. |
+| `build_providers_xlsx.py` | Builds `proveedores.xlsx` from the provider catalogue. |
+| `build_scraper_excalidraw.py` | Generates the Excalidraw architecture diagrams. |
+| `*.excalidraw`, `*.svg`, `plan.html` | Design/planning artifacts. |
+
+## Scope and ethics
+
+Read-only prototypes over **public** odds pages. No login, betting, account
+automation, CAPTCHA bypass, proxy rotation, or concurrent polling. Stop on
+access blocks rather than attempting to circumvent them, and check each site's
+current terms and robots rules before expanding coverage.
+
+## Setup
+
+From the repository root, using the project virtual environment:
+
+```powershell
+& .\.venv\Scripts\python.exe -m pip install -r scrap_providers\requirements.txt
+& .\.venv\Scripts\python.exe -m playwright install chromium
+```
+
+## Common commands
+
+```powershell
+# Run the scraper
+& .\.venv\Scripts\python.exe -m scrap_providers.bet365
+
+# Parse a saved HTML capture offline (no network)
+& .\.venv\Scripts\python.exe -m scrap_providers.bet365 --html-file scrap_providers\data\raw\bet365\<date>\<file>.html
+
+# Offline tests
+& .\.venv\Scripts\python.exe -m unittest discover -s scrap_providers\tests -v
+```
+
+## Not tracked
+
+Scraped runtime artifacts live under `scrap_providers/data/` and are git-ignored
+(see `.gitignore` and `scrap_providers/data/.gitignore`). Only fixtures and
+source are versioned.
