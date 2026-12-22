@@ -29,9 +29,9 @@ class ArbitrageCoreTests(unittest.TestCase):
             implied_probability(Decimal("1.00"))
 
     def test_effective_odds_charges_commission_on_winnings_only(self) -> None:
-        # 5% of the 1.05 of winnings behind 2.05 -> 1.99825.
+        # 5% of the 1.05 of winnings behind 2.05 -> 1 + 1.05 * 0.95 = 1.9975.
         self.assertEqual(
-            effective_odds(Decimal("2.05"), Decimal("0.05")), Decimal("1.99825")
+            effective_odds(Decimal("2.05"), Decimal("0.05")), Decimal("1.9975")
         )
         self.assertEqual(effective_odds(Decimal("2.05")), Decimal("2.05"))
 
@@ -88,10 +88,10 @@ class FinancialLayerTests(unittest.TestCase):
             funding_rate=Decimal("0.03"),
         )
         self.assertEqual(values["roi"], Decimal("0.012"))
-        # 1000 * (1.03 ** (2.5/365) - 1) ~= 0.2049 EUR of opportunity cost.
-        self.assertAlmostEqual(float(values["funding_cost"]), 0.204868, places=5)
-        self.assertAlmostEqual(float(values["net_profit"]), 11.7951, places=4)
-        self.assertAlmostEqual(float(values["npv"]), 11.7951, places=4)
+        # 1000 * (1.03 ** (2.5/365) - 1) ~= 0.2025 EUR of opportunity cost.
+        self.assertAlmostEqual(float(values["funding_cost"]), 0.202478, places=5)
+        self.assertAlmostEqual(float(values["net_profit"]), 11.797522, places=4)
+        self.assertAlmostEqual(float(values["npv"]), 11.795134, places=4)
 
     def test_value_over_time_same_day_has_no_annualization(self) -> None:
         values = value_over_time(
@@ -118,7 +118,8 @@ class FinancialLayerTests(unittest.TestCase):
         # The 5% gross ROI beats the 3% annual cost of capital by a wide margin.
         self.assertGreater(result.net_profit, Decimal("0"))
         self.assertGreater(result.npv, Decimal("0"))
-        self.assertAlmostEqual(float(result.annualized_effective), 1233.837, places=2)
+        self.assertEqual(result.annualized_simple, Decimal("7.30"))
+        self.assertAlmostEqual(float(result.annualized_effective), 1239.6168179, places=4)
 
     def test_evaluate_financial_uses_effective_odds_with_commission(self) -> None:
         legs = [

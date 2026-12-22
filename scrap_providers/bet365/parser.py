@@ -17,23 +17,49 @@ they need a line value the schema does not model.
 
 from __future__ import annotations
 
+import unicodedata
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 from bs4 import BeautifulSoup, Tag
 
-from ..models import Quote
-from .errors import Bet365ParseError
+from ..common_functions.models import Quote
+from .errors import Bet365Error, Bet365ParseError
+from .storage import append_quotes
 
+# What: Provider identifier for normalized quotes.
+# Use case: Every Bet365 quote is attributed to the source provider.
+# Format: Stable lowercase provider slug.
 PROVIDER = "bet365"
 
+# What: Market identifier for a three-way result.
+# Use case: Normalizes Bet365 headers for home/draw/away prices.
+# Format: Stable uppercase market slug.
 MARKET_1X2 = "1X2"
+
+# What: Market identifier for a two-way result.
+# Use case: Normalizes Bet365 headers for two-way prices.
+# Format: Stable lowercase market slug.
 MARKET_MONEYLINE = "moneyline"
 
+# What: Selection mapping for three-way result prices.
+# Use case: Maps normalized selection identifiers to Bet365 header labels.
+# Format: Ordered tuples of (selection identifier, display label).
 SELECTIONS_1X2 = (("home", "1"), ("draw", "X"), ("away", "2"))
+
+# What: Selection mapping for two-way result prices.
+# Use case: Maps normalized selection identifiers to Bet365 header labels.
+# Format: Ordered tuples of (selection identifier, display label).
 SELECTIONS_2WAY = (("home", "1"), ("away", "2"))
 
+_GRID_LINE_RESULT_LABEL = "linea de dinero"
+_GRID_WIN_RESULT_LABEL = "ganara"
+
+# What: Bet365 tab-name to normalized sport mapping.
+# Business rule: Exact tab names map to stable, provider-independent sport identifiers.
+# Format: Dict of exact Spanish tab label to lowercase sport slug.
 SPORT_BY_TAB = {
     # Football and its competitions
     "Fútbol": "football",
@@ -103,8 +129,9 @@ SPORT_BY_TAB = {
     "Política": "politics",
 }
 
-# Keyword fallbacks for tabs whose display name changes with the event
-# (for example "WTA Limoges" is tennis, "Desafío del torneo" is a promotion).
+# What: Keyword fallbacks for renamed Bet365 sport tabs.
+# Business rule: Recognized sport words take precedence when an exact tab name is unavailable.
+# Format: Ordered tuples of lowercase keyword and normalized sport slug.
 SPORT_KEYWORDS = (
     ("fútbol sala", "futsal"),
     ("fútbol australiano", "australian_football"),
@@ -126,7 +153,6 @@ SPORT_KEYWORDS = (
     ("mma", "mma"),
     ("ufc", "mma"),
     ("dardos", "darts"),
-    ("golf", "golf"),
     ("ciclismo", "cycling"),
     ("esquí", "winter_sports"),
     ("esports", "esports"),
@@ -136,11 +162,23 @@ SPORT_KEYWORDS = (
 
 
 def resolve_sport(tab_name: str) -> str:
-    """Map a homepage tab name to a stable sport identifier.
+    """
+    Map a homepage tab name to a stable sport identifier.
 
-    Falls back to keyword matching so a renamed competition tab (for example
-    ``WTA Limoges``) still resolves to the right sport. Unknown names become a
-    slug rather than a bare ``unknown``, so new sports stay distinguishable.
+    Parameters
+    ----------
+    tab_name : str
+        Text displayed on the Bet365 homepage tab.
+
+    Returns
+    -------
+    str
+        Stable sport identifier, or a slug derived from the tab name.
+
+    Note
+    ----
+    Unknown names become a slug rather than a bare ``unknown``, so new sports
+    remain distinguishable.
     """
     name = _clean_text(tab_name)
     if not name:
@@ -178,9 +216,24 @@ def _parse_row(
     source_url: str,
     captured_at: datetime,
     raw_file: str,
+    odds_column: int | None = None,
 ) -> list[Quote]:
     teams = [_clean_text(node.get_text()) for node in row.select("span.cpr-d7")]
-    odds_nodes = row.select("span[data-content]")
+    if odds_column is None:
+        odds_nodes = row.select("span[data-content]")
+    else:
+        columns = row.select("div.cpr-7e")
+        if columns:
+            odds_nodes = (
+                columns[odds_column].select("span[data-content]")
+                if odds_column < len(columns)
+                else []
+            )
+        else:
+            flat_odds = row.select("span[data-content]")
+            odds_per_column = 2
+            start = odds_column * odds_per_column
+            odds_nodes = flat_odds[start:start + odds_per_column]
     if len(teams) != 2:
         raise Bet365ParseError(f"Expected two participants; got {len(teams)}")
     # Empty prices mean the event is not currently offered.
@@ -251,6 +304,56 @@ def _section_market(section: Tag) -> tuple[str, tuple[tuple[str, str], ...]] | N
     return None
 
 
+def _normalize_label(value: str) -> str:
+    """
+    Normalize result-market labels with and without accented characters.
+
+    Parameters
+    ----------
+    value : str
+        Provider label to normalize.
+
+    Returns
+    -------
+    str
+        Lowercase label without Unicode combining marks.
+    """
+    decomposed = unicodedata.normalize("NFKD", value)
+    return "".join(char for char in decomposed if not unicodedata.combining(char)).lower()
+
+
+def _grid_result_market(section: Tag) -> tuple[str, tuple[tuple[str, str], ...], int] | None:
+    """
+    Find a two-way result column in a grid coupon.
+
+    Parameters
+    ----------
+    section : bs4.element.Tag
+        Homepage section containing a grid coupon.
+
+    Returns
+    -------
+    tuple[str, tuple[tuple[str, str], ...], int] or None
+        Market, selections and result-column index, or None for unsupported grids.
+    """
+    header = section.select_one("div.cpr-90")
+    if not header:
+        return None
+    labels = [_clean_text(node.get_text()) for node in header.select("span.ccu-a42f35")]
+    if len(labels) < 4:
+        return None
+    market_labels = [_normalize_label(label) for label in labels[-3:]]
+    for index, label in enumerate(market_labels):
+        if (
+            _GRID_LINE_RESULT_LABEL in label
+            or "nea de dinero" in label
+            or label.startswith(_GRID_WIN_RESULT_LABEL)
+            or label.startswith("ganar")
+        ):
+            return MARKET_MONEYLINE, SELECTIONS_2WAY, index
+    return None
+
+
 def parse_homepage_markets(
     html: str,
     *,
@@ -258,10 +361,35 @@ def parse_homepage_markets(
     captured_at: datetime,
     raw_file: str = "",
 ) -> list[Quote]:
-    """Extract result markets from captured homepage sport tabs.
+    """
+    Extract result markets from captured homepage sport tabs.
 
-    A combined capture marks each pod with ``data-bet365-sport-tab``. Plain
-    single-pod homepage captures remain supported and default to football.
+    Parameters
+    ----------
+    html : str
+        Rendered Bet365 homepage HTML.
+    source_url : str
+        URL associated with the capture.
+    captured_at : datetime
+        UTC capture timestamp.
+    raw_file : str
+        Source capture path.
+
+    Returns
+    -------
+    list[Quote]
+        Deduplicated normalized result-market quotes.
+
+    Raises
+    ------
+    Bet365ParseError
+        If no trustworthy quotes can be extracted or partial malformed events
+        are present.
+
+    Note
+    ----
+    Combined captures mark each pod with ``data-bet365-sport-tab``; plain
+    single-pod captures default to football.
     """
     soup = BeautifulSoup(html, "html.parser")
     quotes: list[Quote] = []
@@ -276,9 +404,14 @@ def parse_homepage_markets(
         sport = resolve_sport(tab_name)
         for section in pod.find_all("section"):
             classified = _section_market(section)
-            if classified is None:
-                continue
-            market, selections = classified
+            odds_column = None
+            if classified is not None:
+                market, selections = classified
+            else:
+                grid = _grid_result_market(section)
+                if grid is None:
+                    continue
+                market, selections, odds_column = grid
             rows = _direct_child_rows(section)
             date_node = section.select_one("span.ccu-a42f35")
             date_label = _clean_text(date_node.get_text()) if date_node else None
@@ -295,6 +428,7 @@ def parse_homepage_markets(
                             source_url=source_url,
                             captured_at=captured_at,
                             raw_file=raw_file,
+                            odds_column=odds_column,
                         )
                     )
                 except Bet365ParseError as exc:
@@ -327,4 +461,77 @@ def _deduplicate(quotes: list[Quote]) -> list[Quote]:
 
 
 def quotes_to_dicts(quotes: list[Quote]) -> list[dict[str, Any]]:
+    """
+    Convert normalized quotes to dictionaries.
+
+    Parameters
+    ----------
+    quotes : list[Quote]
+        Quotes to convert.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        JSON/CSV-safe quote dictionaries.
+    """
     return [quote.to_dict() for quote in quotes]
+
+
+Parser = Callable[..., list[Quote]]
+
+
+def parse_and_store(
+    html: str,
+    *,
+    parser: Parser,
+    data_dir: Path,
+    output_format: str,
+    source_url: str,
+    captured_at: datetime,
+    raw_file: str,
+    error_hint: str = "",
+) -> tuple[list[Quote], Path]:
+    """
+    Parse HTML into quotes and append them to storage.
+
+    Parameters
+    ----------
+    html : str
+        Rendered provider HTML.
+    parser : Parser
+        Homepage parser callable.
+    data_dir : Path
+        Root directory for normalized quote storage.
+    output_format : str
+        Quote storage format.
+    source_url : str
+        URL associated with the capture.
+    captured_at : datetime
+        UTC capture timestamp.
+    raw_file : str
+        Source capture path.
+    error_hint : str
+        Additional context included in parser errors.
+
+    Returns
+    -------
+    tuple[list[Quote], Path]
+        Parsed quotes and the normalized quote output path.
+
+    Raises
+    ------
+    Bet365Error
+        If the parser rejects the page.
+    """
+    try:
+        quotes = parser(
+            html,
+            source_url=source_url,
+            captured_at=captured_at,
+            raw_file=raw_file,
+        )
+    except Bet365ParseError as exc:
+        suffix = f" {error_hint}" if error_hint else ""
+        raise Bet365Error(f"{exc}{suffix}") from exc
+    quotes_path = append_quotes(data_dir, quotes, captured_at, output_format)
+    return quotes, quotes_path

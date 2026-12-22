@@ -1,5 +1,5 @@
 """Read-only scrapers for licensed betting providers."""
 
-from .models import Quote
+from .common_functions.models import Quote
 
 __all__ = ["Quote"]

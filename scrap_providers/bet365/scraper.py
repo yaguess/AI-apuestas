@@ -8,19 +8,36 @@ from pathlib import Path
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-from ..models import Quote
 from .errors import Bet365Error
-from .parser import parse_homepage_markets
-from .pipeline import parse_and_store
 from .storage import save_raw_html
 
+# What: Bet365 public homepage URL.
+# Use case: Default navigation target for live captures.
+# Format: Absolute HTTPS URL.
 DEFAULT_URL = "https://www.bet365.es/#/HO/"
+
+# What: CSS selector for homepage sport-tab navigation buttons.
+# Use case: Live capture discovers tabs and their names from the rendered page.
+# Format: CSS selector for tab button elements.
 TAB_SELECTOR = "div.hcm-a nav button.rct-351fa8"
+
+# What: Homepage tabs excluded from sports capture.
+# Business rule: Casino and in-play/direct pages are not public sports result tabs.
+# Format: Set of exact, case-sensitive Spanish tab labels.
 EXCLUDED_TABS = {"Casino", "Directo"}
+
+# What: Browser user-agent string for live captures.
+# Use case: Chromium presents a desktop Chrome identity to the public Bet365 page.
+# Format: Mozilla-compatible HTTP User-Agent string.
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+# What: Default live-capture timeout.
+# Business rule: Navigation and DOM waits allow a public page enough time to render.
+# Units: Milliseconds.
+DEFAULT_TIMEOUT_MS = 45_000
 
 
 class Bet365ScrapeError(Bet365Error):
@@ -197,14 +214,45 @@ def _capture_all_sections(page: Page, timeout_ms: int) -> str:
 def scrape_bet365(
     *,
     data_dir: Path,
-    output_format: str = "jsonl",
     headless: bool = True,
-    timeout_ms: int = 45_000,
+    timeout_ms: int = DEFAULT_TIMEOUT_MS,
     url: str = DEFAULT_URL,
     all_tabs: bool = True,
     all_sections: bool = True,
-) -> tuple[list[Quote], Path, Path]:
-    """Capture homepage 1X2 and two-way result markets across public sport sections."""
+) -> tuple[Path, str]:
+    """
+    Capture public Bet365 sport sections and save the raw HTML.
+
+    Parameters
+    ----------
+    data_dir : Path
+        Root directory for raw captures.
+    headless : bool
+        Whether Chromium runs without a visible window.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+    url : str
+        Bet365 page URL to open.
+    all_tabs : bool
+        Whether to capture every highlighted homepage sport tab.
+    all_sections : bool
+        Whether to include discoverable public sport routes.
+
+    Returns
+    -------
+    tuple[Path, str]
+        Saved raw HTML path and the final URL reached after redirects.
+
+    Raises
+    ------
+    Bet365ScrapeError
+        If the live capture cannot produce trustworthy HTML.
+
+    Note
+    ----
+    The capture stops at the raw HTML checkpoint. Parsing and storage are a
+    later step that reads the returned file.
+    """
     captured_at = datetime.now(timezone.utc)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=headless)
@@ -247,14 +295,4 @@ def scrape_bet365(
             browser.close()
 
     raw_path = save_raw_html(data_dir, html, captured_at)
-    quotes, quotes_path = parse_and_store(
-        html,
-        parser=parse_homepage_markets,
-        data_dir=data_dir,
-        output_format=output_format,
-        source_url=final_url,
-        captured_at=captured_at,
-        raw_file=raw_path.as_posix(),
-        error_hint=f"Raw HTML retained at {raw_path}",
-    )
-    return quotes, raw_path, quotes_path
+    return raw_path, final_url

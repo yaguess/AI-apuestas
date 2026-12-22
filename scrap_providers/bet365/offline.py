@@ -5,21 +5,46 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..models import Quote
+from ..common_functions.constants import DEFAULT_OUTPUT_FORMAT
+from ..common_functions.models import Quote
 from .errors import Bet365Error
-from .parser import parse_homepage_markets
-from .pipeline import parse_and_store
+from .parser import parse_and_store, parse_homepage_markets
 
 
 def parse_html_file(
     *,
     html_file: Path,
     data_dir: Path,
-    output_format: str = "jsonl",
+    output_format: str = DEFAULT_OUTPUT_FORMAT,
     source_url: str,
     captured_at: datetime | None = None,
 ) -> tuple[list[Quote], Path, Path]:
-    """Read, parse, and append quotes from an existing local HTML capture."""
+    """
+    Read, parse, and append quotes from an existing local HTML capture.
+
+    Parameters
+    ----------
+    html_file : Path
+        Existing UTF-8 rendered HTML capture.
+    data_dir : Path
+        Root directory for normalized quote storage.
+    output_format : str
+        Quote storage format.
+    source_url : str
+        URL recorded in normalized quotes.
+    captured_at : datetime or None
+        Capture timestamp; the current UTC time is used when omitted.
+
+    Returns
+    -------
+    tuple[list[Quote], Path, Path]
+        Parsed quotes, resolved input path, and normalized quote path.
+
+    Raises
+    ------
+    Bet365Error
+        If the input does not exist or cannot be parsed and stored.
+    """
     if not html_file.is_file():
         raise Bet365Error(f"HTML input file does not exist: {html_file}")
     try:

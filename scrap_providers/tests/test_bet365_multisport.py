@@ -11,10 +11,21 @@ from scrap_providers.bet365.parser import (
     parse_homepage_markets,
     resolve_sport,
 )
-from scrap_providers.models import Quote
+from scrap_providers.common_functions.models import Quote
 
+# What: Combined Bet365 multisport HTML fixture path.
+# Use case: Parser tests cover multiple rendered sport tabs.
+# Format: Workspace-relative Path derived from the test module.
 FIXTURE = Path(__file__).parent / "fixtures" / "bet365_home_multisport.html"
+
+# What: Fixed UTC capture timestamp for tests.
+# Use case: Multisport parser assertions remain deterministic.
+# Format: UTC datetime with microseconds omitted.
 CAPTURED_AT = datetime(2026, 12, 17, 16, 21, 43, tzinfo=timezone.utc)
+
+# What: Source URL recorded for fixture quotes.
+# Use case: Identifies the homepage from which the fixture was captured.
+# Format: Absolute Bet365 homepage URL.
 SOURCE_URL = "https://www.bet365.es/#/HO/"
 
 
@@ -35,14 +46,15 @@ class Bet365MarketTests(unittest.TestCase):
     def test_two_market_shapes_are_extracted(self) -> None:
         quotes = parse()
         # Fútbol 1X2 (1 event x 3) + La Liga 1X2 (1 x 3)
-        # + Dardos two-way (1 x 2). The Euroliga handicap grid is skipped.
-        self.assertEqual(len(quotes), 8)
+        # + Dardos two-way (1 x 2) + Euroliga grid moneyline (1 x 2).
+        self.assertEqual(len(quotes), 10)
         self.assertEqual(
             {q.event_name for q in quotes},
             {
                 "Real Avila v Real Madrid",
                 "Sevilla v Racing Santander",
                 "Bradley Brooks v Paul Krohne",
+                "Real Madrid v Valencia",
             },
         )
 
@@ -60,9 +72,11 @@ class Bet365MarketTests(unittest.TestCase):
         self.assertEqual([q.selection_name for q in quotes], ["Bradley Brooks", "Paul Krohne"])
         self.assertEqual([q.odds_decimal for q in quotes], [Decimal("1.44"), Decimal("2.75")])
 
-    def test_handicap_grid_is_skipped(self) -> None:
-        """Spread/total grids need a line value the schema does not model."""
-        self.assertNotIn("Real Madrid v Valencia", {q.event_name for q in parse()})
+    def test_grid_result_column_is_extracted(self) -> None:
+        quotes = by_event(parse(), "Real Madrid v Valencia")
+        self.assertEqual([q.market for q in quotes], [MARKET_MONEYLINE] * 2)
+        self.assertEqual([q.selection for q in quotes], ["home", "away"])
+        self.assertEqual([q.odds_decimal for q in quotes], [Decimal("1.35"), Decimal("3.10")])
 
     def test_sport_is_taken_from_the_tab(self) -> None:
         sports = {q.event_name: q.sport for q in parse()}

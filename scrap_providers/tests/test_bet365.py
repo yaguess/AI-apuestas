@@ -11,9 +11,17 @@ from tempfile import TemporaryDirectory
 from scrap_providers.bet365.errors import Bet365ParseError
 from scrap_providers.bet365.parser import MARKET_1X2, parse_homepage_markets
 from scrap_providers.bet365.storage import append_quotes
-from scrap_providers.models import Quote
+from scrap_providers.common_functions.constants import FORMAT_CSV, FORMAT_JSONL
+from scrap_providers.common_functions.models import Quote
 
+# What: Captured Bet365 HTML fixture path.
+# Use case: Parser and storage tests exercise the same representative capture.
+# Format: Workspace-relative Path derived from the test module.
 FIXTURE = Path(__file__).parent / "fixtures" / "bet365_home.html"
+
+# What: Fixed UTC capture timestamp for tests.
+# Use case: Storage layout assertions remain deterministic.
+# Format: UTC datetime with microseconds omitted.
 CAPTURED_AT = datetime(2026, 12, 17, 16, 21, 43, tzinfo=timezone.utc)
 
 
@@ -72,14 +80,14 @@ class Bet365StorageTests(unittest.TestCase):
         quotes = parse_fixture()
         with TemporaryDirectory() as temp_dir:
             data_dir = Path(temp_dir)
-            jsonl_path = append_quotes(data_dir, quotes, CAPTURED_AT, "jsonl")
-            append_quotes(data_dir, quotes[:1], CAPTURED_AT, "jsonl")
+            jsonl_path = append_quotes(data_dir, quotes, CAPTURED_AT, FORMAT_JSONL)
+            append_quotes(data_dir, quotes[:1], CAPTURED_AT, FORMAT_JSONL)
             lines = jsonl_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 7)
             self.assertEqual(json.loads(lines[0])["selection"], "home")
 
-            csv_path = append_quotes(data_dir, quotes, CAPTURED_AT, "csv")
-            append_quotes(data_dir, quotes[:1], CAPTURED_AT, "csv")
+            csv_path = append_quotes(data_dir, quotes, CAPTURED_AT, FORMAT_CSV)
+            append_quotes(data_dir, quotes[:1], CAPTURED_AT, FORMAT_CSV)
             with csv_path.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.DictReader(handle))
             self.assertEqual(len(rows), 7)
