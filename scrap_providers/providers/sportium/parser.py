@@ -946,3 +946,5 @@ def parse_and_store(
     except SportiumParseError as exc:
         suffix = f" {error_hint}" if error_hint else ""
         raise SportiumError(f"{exc}{suffix}") from exc
+    quotes_path = append_quotes(data_dir, quotes, captured_at, output_format)
+    return quotes, quotes_path

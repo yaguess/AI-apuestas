@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from scrap_providers.bet365.parser import (
+from scrap_providers.providers.bet365.parser import (
     MARKET_1X2,
     MARKET_MONEYLINE,
     parse_homepage_markets,

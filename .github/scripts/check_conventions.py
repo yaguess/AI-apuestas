@@ -59,7 +59,7 @@ PROVIDER_ROOT = "scrap_providers"
 COMMON_MODULE = str(Path(PROVIDER_ROOT) / "models.py")
 
 # Directories under PROVIDER_ROOT that hold no provider constants.
-NON_PROVIDER_DIRECTORIES = frozenset({"tests"})
+NON_PROVIDER_DIRECTORIES = frozenset({"tests", "auxiliar_functions", "common_functions"})
 
 _ENTRY_RE = re.compile(r"^(?P<name>\*{0,2}[A-Za-z_]\w*)\s*:\s*(?P<type>\S.*)$")
 _NAME_RE = re.compile(r"^[A-Za-z_][\w.]*$")
@@ -1582,6 +1582,10 @@ def provider_of(path: str) -> str | None:
     if len(parts) <= index + 2:
         return None
     name = parts[index + 1]
+    if name == "providers":
+        if len(parts) <= index + 3:
+            return None
+        name = parts[index + 2]
     return None if name in NON_PROVIDER_DIRECTORIES else name
 
 

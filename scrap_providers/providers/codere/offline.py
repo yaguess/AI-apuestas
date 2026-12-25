@@ -1,4 +1,4 @@
-""Parse a previously saved rendered Codere HTML file without a browser."""
+"""Parse a previously saved rendered Codere HTML file without a browser."""
 
 from __future__ import annotations
 

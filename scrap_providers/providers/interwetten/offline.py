@@ -1,151 +1,74 @@
-""CLI: python -m scrap_providers.interwetten [options]."""
+"""Parse a previously saved Interwetten JSON capture without a browser."""
 
 from __future__ import annotations
 
-import argparse
-import json
-import sys
-from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
-from ...auxiliar_functions.interwetten_cli import build_parser
-from ...common_functions.console import configure_console
+from ...common_functions.constants import DEFAULT_OUTPUT_FORMAT
 from ...common_functions.models import Quote
 from .errors import InterwettenError
-from .offline import parse_html_file
-from .scraper import scrape_interwetten
+from .parser import parse_and_store, parse_captured_events
 
 
-def capture_interwetten(args: argparse.Namespace) -> tuple[Path, str]:
-    """
-    Produce the raw capture this run will parse.
-
-    Parameters
-    ----------
-    args : argparse.Namespace
-        Parsed command-line arguments.
-
-    Returns
-    -------
-    tuple[Path, str]
-        Raw capture path and the source URL recorded for its quotes.
-
-    Raises
-    ------
-    InterwettenScrapeError
-        If a live capture fails, and the offline path was not requested.
-    """
-    if args.html_file:
-        return args.html_file, args.url
-    return scrape_interwetten(
-        data_dir=args.data_dir,
-        headless=not args.headed,
-        timeout_ms=args.timeout_ms,
-        url=args.url,
-    )
-
-
-def parse_capture(
-    raw_path: Path,
-    source_url: str,
+def parse_html_file(
     *,
+    html_file: Path,
     data_dir: Path,
-    output_format: str,
-) -> tuple[list[Quote], Path]:
+    source_url: str,
+    output_format: str = DEFAULT_OUTPUT_FORMAT,
+    captured_at: datetime | None = None,
+) -> tuple[list[Quote], Path, Path]:
     """
-    Parse a raw capture and append its normalized quotes.
+    Read, parse, and append quotes from an existing local Interwetten capture.
 
     Parameters
     ----------
-    raw_path : Path
-        Existing JSON capture to parse.
-    source_url : str
-        URL recorded in the normalized quotes.
+    html_file : Path
+        Existing UTF-8 JSON capture.
     data_dir : Path
         Root directory for normalized quote storage.
+    source_url : str
+        URL recorded in normalized quotes.
     output_format : str
         Quote storage format.
+    captured_at : datetime or None
+        Capture timestamp; the current UTC time is used when omitted.
 
     Returns
     -------
-    tuple[list[Quote], Path]
-        Parsed quotes and the normalized quote output path.
+    tuple[list[Quote], Path, Path]
+        Parsed quotes, resolved input path, and normalized quote path.
 
     Raises
     ------
     InterwettenError
-        If the capture cannot be read, parsed, or stored.
+        If the input does not exist or cannot be parsed and stored.
+
+    Note
+    ----
+    The parameter keeps the name the shared command-line entry point uses for
+    every provider, even though an Interwetten capture holds JSON rather than
+    markup.
     """
-    quotes, _resolved_path, quotes_path = parse_html_file(
-        html_file=raw_path,
+    if not html_file.is_file():
+        raise InterwettenError(f"Capture file does not exist: {html_file}")
+    try:
+        payload = html_file.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise InterwettenError(f"Capture must be UTF-8: {html_file}") from exc
+
+    timestamp = captured_at or datetime.now(timezone.utc)
+    raw_path = html_file.resolve()
+    quotes, quotes_path = parse_and_store(
+        payload,
+        parser=parse_captured_events,
         data_dir=data_dir,
         output_format=output_format,
         source_url=source_url,
+        captured_at=timestamp,
+        raw_file=raw_path.as_posix(),
+        error_hint=f"Input capture: {raw_path}",
     )
-    return quotes, quotes_path
-
-
-def print_capture_summary(
-    quotes: list[Quote],
-    raw_path: Path,
-    quotes_path: Path,
-    print_json: bool,
-) -> None:
-    """
-    Print captured Interwetten events and output paths.
-
-    Parameters
-    ----------
-    quotes : list[Quote]
-        Normalized quotes captured from Interwetten.
-    raw_path : Path
-        Path to the raw capture.
-    quotes_path : Path
-        Path to the normalized quotes.
-    print_json : bool
-        Whether normalized records should also be printed as JSON.
-    """
-    events: dict[str, list[str]] = defaultdict(list)
-    for quote in quotes:
-        events[f"[{quote.sport}] {quote.event_name}"].append(
-            f"{quote.selection_name}={quote.odds_decimal}"
-        )
-    for event_name, prices in events.items():
-        print(f"{event_name}: {' | '.join(prices)}")
-    print(f"\nCaptured {len(events)} events / {len(quotes)} quotes")
-    print(f"Raw: {raw_path}")
-    print(f"Quotes: {quotes_path}")
-    if print_json:
-        print(json.dumps([quote.to_dict() for quote in quotes], ensure_ascii=False, indent=2))
-
-
-def main() -> int:
-    """
-    Run the Interwetten capture and parse command.
-
-    Returns
-    -------
-    int
-        Zero on success and one when capture or parsing fails.
-    """
-    configure_console()
-    args = build_parser().parse_args()
-    try:
-        raw_path, source_url = capture_interwetten(args)
-        quotes, quotes_path = parse_capture(
-            raw_path,
-            source_url,
-            data_dir=args.data_dir,
-            output_format=args.format,
-        )
-    except (InterwettenError, OSError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-
-    print_capture_summary(quotes, raw_path, quotes_path, args.print_json)
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return quotes, raw_path, quotes_path
 

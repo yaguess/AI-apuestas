@@ -394,7 +394,7 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,
-                viewport=COUPON_VIEWPORT,
+                viewport=COUPON_VIEWPORT_SIZE,
                 **COUPON_CONTEXT_SETTINGS,
             )
             return _capture_sports(context, url, timeout_ms)
@@ -676,3 +676,4 @@ def _sport_coupon_url(base_url: str, alias: str) -> str:
     parts = urlsplit(base_url)
     prefix = parts.path.rstrip("/").rpartition("/")[0]
     return f"{parts.scheme}://{parts.netloc}{prefix}/{alias}"
+

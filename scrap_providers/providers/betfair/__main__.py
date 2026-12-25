@@ -1,4 +1,4 @@
-""CLI: python -m scrap_providers.betfair [options]."""
+"""CLI: python -m scrap_providers.betfair [options]."""
 
 from __future__ import annotations
 

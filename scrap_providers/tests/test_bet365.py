@@ -8,9 +8,9 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from scrap_providers.bet365.errors import Bet365ParseError
-from scrap_providers.bet365.parser import MARKET_1X2, parse_homepage_markets
-from scrap_providers.bet365.storage import append_quotes
+from scrap_providers.providers.bet365.errors import Bet365ParseError
+from scrap_providers.providers.bet365.parser import MARKET_1X2, parse_homepage_markets
+from scrap_providers.providers.bet365.storage import append_quotes
 from scrap_providers.common_functions.constants import FORMAT_CSV, FORMAT_JSONL
 from scrap_providers.common_functions.models import Quote
 

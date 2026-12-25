@@ -32,11 +32,20 @@ From the repository root, using the project virtual environment:
 ## Common commands
 
 ```powershell
+# Run every provider, then scan stored quotes for arbitrage opportunities
+& .\.venv\Scripts\python.exe run_all.py
+
+# Run captures with custom concurrency/time limits
+& .\.venv\Scripts\python.exe run_all.py --parallel 5 --timeout 120
+
 # Run the scraper
-& .\.venv\Scripts\python.exe -m scrap_providers.bet365
+& .\.venv\Scripts\python.exe -m scrap_providers.providers.bet365
+
+# Scan quotes only
+& .\.venv\Scripts\python.exe -m surebet.find_arbitrage
 
 # Parse a saved HTML capture offline (no network)
-& .\.venv\Scripts\python.exe -m scrap_providers.bet365 --html-file scrap_providers\data\raw\bet365\<date>\<file>.html
+& .\.venv\Scripts\python.exe -m scrap_providers.providers.bet365 --html-file scrap_providers\data\raw\bet365\<date>\<file>.html
 
 # Offline tests
 & .\.venv\Scripts\python.exe -m unittest discover -s scrap_providers\tests -v

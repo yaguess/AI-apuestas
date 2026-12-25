@@ -127,17 +127,17 @@ SPORT_BY_ID = {
 # verified against, so a coupon still lands on a stable slug.
 # Format: Dict of lowercase Spanish sport label to lowercase sport slug.
 SPORT_BY_NAME = {
-    "fútbol": "football",
+    "fÃºtbol": "football",
     "tenis": "tennis",
     "baloncesto": "basketball",
     "balonmano": "handball",
     "voleibol": "volleyball",
     "hockey hielo": "ice_hockey",
-    "béisbol": "baseball",
-    "fútbol americano": "american_football",
-    "fútbol australiano": "australian_football",
-    "fútbol sala": "futsal",
-    "bádminton": "badminton",
+    "bÃ©isbol": "baseball",
+    "fÃºtbol americano": "american_football",
+    "fÃºtbol australiano": "australian_football",
+    "fÃºtbol sala": "futsal",
+    "bÃ¡dminton": "badminton",
     "tenis de mesa": "table_tennis",
     "criquet": "cricket",
     "dardos": "darts",
@@ -150,14 +150,14 @@ SPORT_BY_NAME = {
     "motor": "motorsport",
     "esports": "esports",
     "ciclismo": "cycling",
-    "política": "politics",
+    "polÃ­tica": "politics",
 }
 
 # What: Spanish weekday abbreviations indexed by ``datetime.weekday``.
 # Business rule: The kickoff label is presented to Spanish-speaking users, and
 # ``weekday`` numbers Monday as zero.
 # Format: Tuple of three-letter abbreviations.
-WEEKDAY_LABELS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
+WEEKDAY_LABELS = ("lun", "mar", "miÃ©", "jue", "vie", "sÃ¡b", "dom")
 
 # What: Spanish month abbreviations indexed by ``datetime.month - 1``.
 # Business rule: The kickoff label is presented to Spanish-speaking users.
@@ -242,7 +242,7 @@ def resolve_sport(sport_id: Any, sport_name: str) -> str:
     sport_id : Any
         Provider sport id, such as ``1``.
     sport_name : str
-        Provider sport label, such as ``Fútbol``.
+        Provider sport label, such as ``FÃºtbol``.
 
     Returns
     -------
@@ -504,7 +504,7 @@ def _market_node(card: dict[str, Any]) -> dict[str, Any]:
 
 def _is_result_market(market: dict[str, Any]) -> bool:
     """
-    Report whether a market is an open plain result market.
+    Report whether a market is an open, pre-match, plain result market.
 
     Parameters
     ----------
@@ -514,12 +514,19 @@ def _is_result_market(market: dict[str, Any]) -> bool:
     Returns
     -------
     bool
-        True when the market type is a plain result market and the market still
-        trades.
+        True when the market type is a plain result market, the market still
+        trades, and the provider has not moved it in play.
+
+    Note
+    ----
+    A coupon keeps showing an event once it starts, so a market the provider
+    flags as in play is a live price that must not be reported as a pre-match
+    quote.
     """
     return (
         market.get("marketType") in RESULT_MARKET_TYPES
         and market.get("marketStatus") == OPEN_MARKET_STATUS
+        and not market.get("inplay")
     )
 
 
@@ -1072,3 +1079,4 @@ def parse_and_store(
         raise BetfairError(f"{exc}{suffix}") from exc
     quotes_path = append_quotes(data_dir, quotes, captured_at, output_format)
     return quotes, quotes_path
+

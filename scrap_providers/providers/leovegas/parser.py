@@ -2,7 +2,7 @@
 
 LeoVegas publishes its sportsbook through the platform's own offering API, so a
 capture holds that platform's JSON documents rather than rendered markup. One
-document per sport carries every event the sport currently prices, and each
+document per coupon carries every event the listing currently prices, and each
 event carries the offers the provider currently publishes:
 
 * ``event`` names the two participants, the kickoff, and the breadcrumb the
@@ -85,6 +85,21 @@ THREE_WAY_OUTCOME_TYPES = frozenset(
 # Format: Inclusive integer bounds on the outcome count.
 MIN_OUTCOMES = 2
 MAX_OUTCOMES = 3
+
+# What: Reading order of the outcome types of a result offer.
+# Business rule: The platform publishes the outcomes in its own order, so the
+# sides are ordered home, draw, away before any selection is assigned.
+# Format: Dict of platform outcome-type code to its zero-based position.
+OUTCOME_TYPE_ORDER = {
+    HOME_OUTCOME_TYPE: 0,
+    DRAW_OUTCOME_TYPE: 1,
+    AWAY_OUTCOME_TYPE: 2,
+}
+
+# What: Key of the capture holding the coupon documents the walk collected.
+# Business rule: The parser reads this key, and the capture walk writes it.
+# Format: Lowercase object key.
+COUPONS_SECTION = "coupons"
 
 # What: Ordinal label of the home side of a result offer.
 # Business rule: Some sports label the sides with their ordinal instead of the
@@ -172,7 +187,7 @@ SPORT_BY_CODE = {
 # Business rule: The kickoff label is presented to Spanish-speaking users, and
 # ``weekday`` numbers Monday as zero.
 # Format: Tuple of three-letter abbreviations.
-WEEKDAY_LABELS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
+WEEKDAY_LABELS = ("lun", "mar", "miÃ©", "jue", "vie", "sÃ¡b", "dom")
 
 # What: Spanish month abbreviations indexed by ``datetime.month - 1``.
 # Business rule: The kickoff label is presented to Spanish-speaking users.
@@ -292,7 +307,7 @@ def parse_captured_events(
     Parameters
     ----------
     payload : str
-        JSON text of the captured sport documents, keyed by platform sport key.
+        JSON text of the captured coupon documents, keyed by coupon path.
     source_url : str
         URL associated with the capture.
     captured_at : datetime
@@ -308,16 +323,16 @@ def parse_captured_events(
     Raises
     ------
     LeovegasParseError
-        If no result market can be extracted, or the payload holds a sport
+        If no result market can be extracted, or the payload holds a coupon
         document that cannot be read.
     """
-    sports = _load_sports(payload)
+    coupons = _load_coupons(payload)
     capture = _CaptureContext(
         source_url=source_url,
         captured_at=captured_at,
         raw_file=raw_file,
     )
-    quotes, errors = _collect_quotes(sports, capture)
+    quotes, errors = _collect_quotes(coupons, capture)
     if not quotes:
         detail = f" First error: {errors[0]}" if errors else ""
         raise LeovegasParseError(
@@ -326,15 +341,15 @@ def parse_captured_events(
         )
     if errors:
         raise LeovegasParseError(
-            f"Refusing partial extraction: {len(errors)} unusable sport(s). "
+            f"Refusing partial extraction: {len(errors)} unusable coupon(s). "
             + " | ".join(errors[:3])
         )
     return _deduplicate(quotes)
 
 
-def _load_sports(payload: str) -> dict[str, Any]:
+def _load_coupons(payload: str) -> dict[str, Any]:
     """
-    Read the captured payload into the sport documents it holds.
+    Read the captured payload into the coupon documents it holds.
 
     Parameters
     ----------
@@ -344,12 +359,12 @@ def _load_sports(payload: str) -> dict[str, Any]:
     Returns
     -------
     dict[str, Any]
-        Sport document by the platform sport key it was captured for.
+        Coupon document by the coupon path it was captured from.
 
     Raises
     ------
     LeovegasParseError
-        If the payload is not JSON or does not hold a ``sports`` mapping.
+        If the payload is not JSON or does not hold a coupons mapping.
     """
     try:
         document = json.loads(payload)
@@ -357,60 +372,60 @@ def _load_sports(payload: str) -> dict[str, Any]:
         raise LeovegasParseError(f"Capture is not valid JSON: {exc}") from exc
     if not isinstance(document, dict):
         raise LeovegasParseError("Capture must be a JSON object")
-    sports = document.get(SPORTS_SECTION)
-    if not isinstance(sports, dict):
-        raise LeovegasParseError(f"Capture must hold a '{SPORTS_SECTION}' mapping")
-    return sports
+    coupons = document.get(COUPONS_SECTION)
+    if not isinstance(coupons, dict):
+        raise LeovegasParseError(f"Capture must hold a '{COUPONS_SECTION}' mapping")
+    return coupons
 
 
 def _collect_quotes(
-    sports: dict[str, Any],
+    coupons: dict[str, Any],
     capture: _CaptureContext,
 ) -> tuple[list[Quote], list[str]]:
     """
-    Build the quotes of every captured sport document.
+    Build the quotes of every captured coupon document.
 
     Parameters
     ----------
-    sports : dict[str, Any]
-        Sport documents keyed by the sport key they were captured for.
+    coupons : dict[str, Any]
+        Coupon documents keyed by the path they were captured from.
     capture : _CaptureContext
         Provenance of the capture.
 
     Returns
     -------
     tuple[list[Quote], list[str]]
-        Quotes in capture order, and a description of each sport that could not
+        Quotes in capture order, and a description of each coupon that could not
         be read.
 
     Note
     ----
-    An unreadable sport document is reported rather than skipped silently, so a
+    An unreadable coupon document is reported rather than skipped silently, so a
     partial extraction is never mistaken for a complete one.
     """
     quotes: list[Quote] = []
     errors: list[str] = []
-    for sport_key, document in sports.items():
-        sport_quotes, sport_errors = _sport_quotes(sport_key, document, capture)
-        quotes.extend(sport_quotes)
-        errors.extend(sport_errors)
+    for coupon_path, document in coupons.items():
+        coupon_quotes, coupon_errors = _coupon_quotes(coupon_path, document, capture)
+        quotes.extend(coupon_quotes)
+        errors.extend(coupon_errors)
     return quotes, errors
 
 
-def _sport_quotes(
-    sport_key: str,
+def _coupon_quotes(
+    coupon_path: str,
     document: Any,
     capture: _CaptureContext,
 ) -> tuple[list[Quote], list[str]]:
     """
-    Build the quotes of every event one captured sport document holds.
+    Build the quotes of every event one captured coupon document holds.
 
     Parameters
     ----------
-    sport_key : str
-        Platform sport key the document was captured for.
+    coupon_path : str
+        Path the coupon was captured from.
     document : Any
-        One captured sport document.
+        One captured coupon document.
     capture : _CaptureContext
         Provenance of the capture.
 
@@ -418,7 +433,7 @@ def _sport_quotes(
     -------
     tuple[list[Quote], list[str]]
         Quotes in capture order, and a description of each event that could not
-        be read, labelled with its sport key.
+        be read, labelled with its coupon path.
     """
     quotes: list[Quote] = []
     errors: list[str] = []
@@ -426,18 +441,18 @@ def _sport_quotes(
         try:
             quotes.extend(_event_quotes(entry, capture))
         except LeovegasParseError as exc:
-            errors.append(f"[{sport_key}] {exc}")
+            errors.append(f"[{coupon_path}] {exc}")
     return quotes, errors
 
 
 def _event_entries(document: Any) -> list[Any]:
     """
-    Read the events of one captured sport document.
+    Read the events of one captured coupon document.
 
     Parameters
     ----------
     document : Any
-        One captured sport document.
+        One captured coupon document.
 
     Returns
     -------
@@ -447,7 +462,7 @@ def _event_entries(document: Any) -> list[Any]:
     """
     if not isinstance(document, dict):
         return []
-    events = document.get(EVENTS_KEY)
+    events = document.get("events")
     return events if isinstance(events, list) else []
 
 
@@ -478,10 +493,8 @@ def _event_quotes(entry: Any, capture: _CaptureContext) -> list[Quote]:
     The coupon of a sport can also carry events without two participants, which
     offer no result market and are therefore skipped rather than reported.
     """
-    event = entry.get("event") if isinstance(entry, dict) else None
-    if not isinstance(event, dict):
-        raise LeovegasParseError("Event entry does not hold an event document")
-    if event.get("state") != PRE_MATCH_STATE:
+    event = _pre_match_event(entry)
+    if event is None:
         return []
     participants = _participants(event)
     if participants is None:
@@ -490,7 +503,61 @@ def _event_quotes(entry: Any, capture: _CaptureContext) -> list[Quote]:
     offer = _result_offer(entry, home_team, away_team)
     if offer is None:
         return []
-    context = _EventContext(
+    return _market_quotes(offer, _event_context(event, home_team, away_team, capture))
+
+
+def _pre_match_event(entry: Any) -> dict[str, Any] | None:
+    """
+    Read the event of one captured entry when it has not started yet.
+
+    Parameters
+    ----------
+    entry : Any
+        One captured event entry.
+
+    Returns
+    -------
+    dict[str, Any] or None
+        The event document of a fixture that has not started, or None when the
+        entry holds no event document or the fixture already started.
+
+    Raises
+    ------
+    LeovegasParseError
+        If the entry does not hold an event document.
+    """
+    event = entry.get("event") if isinstance(entry, dict) else None
+    if not isinstance(event, dict):
+        raise LeovegasParseError("Event entry does not hold an event document")
+    return event if event.get("state") == PRE_MATCH_STATE else None
+
+
+def _event_context(
+    event: dict[str, Any],
+    home_team: str,
+    away_team: str,
+    capture: _CaptureContext,
+) -> _EventContext:
+    """
+    Build the metadata every quote of one event shares.
+
+    Parameters
+    ----------
+    event : dict[str, Any]
+        One captured event document.
+    home_team : str
+        Home participant name.
+    away_team : str
+        Away participant name.
+    capture : _CaptureContext
+        Provenance of the capture.
+
+    Returns
+    -------
+    _EventContext
+        Sport, competition, participants, kickoff, and provenance of the event.
+    """
+    return _EventContext(
         sport=resolve_sport(event.get("sport")),
         competition=_competition(event),
         event_name=f"{home_team}{EVENT_NAME_SEPARATOR}{away_team}",
@@ -502,7 +569,6 @@ def _event_quotes(entry: Any, capture: _CaptureContext) -> list[Quote]:
         captured_at=capture.captured_at,
         raw_file=capture.raw_file,
     )
-    return _market_quotes(offer, context)
 
 
 def _participants(event: dict[str, Any]) -> tuple[str, str] | None:
@@ -521,8 +587,8 @@ def _participants(event: dict[str, Any]) -> tuple[str, str] | None:
         two participants.
     """
     names = (
-        _clean_text(event.get(HOME_NAME_FIELD)),
-        _clean_text(event.get(AWAY_NAME_FIELD)),
+        _clean_text(event.get("homeName")),
+        _clean_text(event.get("awayName")),
     )
     if not all(names):
         return None
@@ -560,7 +626,7 @@ def _result_offer(
     """
     candidates = [
         offer
-        for offer in entry.get(BET_OFFERS_KEY) or []
+        for offer in entry.get("betOffers") or []
         if _is_result_offer(offer, home_team, away_team)
     ]
     if not candidates:
@@ -611,11 +677,58 @@ def _is_result_offer(offer: Any, home_team: str, away_team: str) -> bool:
     if not isinstance(offer, dict) or _offer_type_id(offer) != RESULT_OFFER_TYPE_ID:
         return False
     outcomes = _priced_outcomes(offer)
-    if outcomes is None:
+    if outcomes is None or not _has_result_types(outcomes):
         return False
+    return _sides_match_result(outcomes, home_team, away_team)
+
+
+def _has_result_types(outcomes: list[dict[str, Any]]) -> bool:
+    """
+    Report whether priced outcomes carry a result's exact outcome types.
+
+    Parameters
+    ----------
+    outcomes : list[dict[str, Any]]
+        Outcomes of one offer, ordered home, draw, away.
+
+    Returns
+    -------
+    bool
+        True when the outcomes carry exactly the types a two-way or three-way
+        result is built from.
+    """
     types = frozenset(_outcome_type(outcome) for outcome in outcomes)
-    if types != _required_outcome_types(len(outcomes)):
-        return False
+    return types == _required_outcome_types(len(outcomes))
+
+
+def _sides_match_result(
+    outcomes: list[dict[str, Any]],
+    home_team: str,
+    away_team: str,
+) -> bool:
+    """
+    Report whether ordered outcomes read as the result of two participants.
+
+    Parameters
+    ----------
+    outcomes : list[dict[str, Any]]
+        Outcomes of one offer, ordered home, draw, away.
+    home_team : str
+        Home participant name.
+    away_team : str
+        Away participant name.
+
+    Returns
+    -------
+    bool
+        True when each side is its own participant, and when the middle outcome
+        is a draw only for a three-way result.
+
+    Note
+    ----
+    A spread repeats the two participants, so the caller rejects lined offers
+    before this check; identity alone would not separate them.
+    """
     if not _names_side(outcomes[0], home_team, HOME_ORDINAL_LABEL):
         return False
     if not _names_side(outcomes[-1], away_team, AWAY_ORDINAL_LABEL):
@@ -790,7 +903,7 @@ def _naming_fields(outcome: dict[str, Any]) -> list[str]:
     """
     fields = [
         _clean_text(outcome.get(field))
-        for field in (PARTICIPANT_FIELD, LABEL_FIELD, ENGLISH_LABEL_FIELD)
+        for field in ("participant", "label", "englishLabel")
     ]
     return [field for field in fields if field]
 
@@ -829,7 +942,7 @@ def _offer_type_id(offer: dict[str, Any]) -> int | None:
     int or None
         The offer-type identifier, or None when it is absent.
     """
-    offer_type = offer.get(BET_OFFER_TYPE_KEY)
+    offer_type = offer.get("betOfferType")
     if not isinstance(offer_type, dict):
         return None
     offer_type_id = offer_type.get("id")
@@ -942,7 +1055,7 @@ def _competition(event: dict[str, Any]) -> str:
         Competition name, with the leading sport level omitted because the sport
         is recorded separately.
     """
-    labels = [_clean_text(level.get("name")) for level in event.get(PATH_KEY) or []]
+    labels = [_clean_text(level.get("name")) for level in event.get("path") or []]
     return COMPETITION_SEPARATOR.join(label for label in labels[1:] if label)
 
 
@@ -961,7 +1074,7 @@ def _event_local_time(event: dict[str, Any]) -> datetime | None:
         The kickoff in the provider's own market timezone, or None when the
         timestamp is missing or unreadable.
     """
-    raw = event.get(START_FIELD)
+    raw = event.get("start")
     if not isinstance(raw, str) or not raw:
         return None
     try:
@@ -1149,3 +1262,4 @@ def parse_and_store(
         raise LeovegasError(f"{exc}{suffix}") from exc
     quotes_path = append_quotes(data_dir, quotes, captured_at, output_format)
     return quotes, quotes_path
+

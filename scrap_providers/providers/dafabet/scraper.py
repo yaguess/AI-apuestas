@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import BrowserContext, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
@@ -313,8 +313,8 @@ def _sport_events(page: Page, link: str, timeout_ms: int) -> list[dict]:
     Returns
     -------
     list[dict]
-        Captured event documents, or an empty list when the coupon requests
-        none or the payload cannot be read.
+        Captured event documents, or an empty list when the coupon cannot be
+        opened, requests no events, or returns a payload that cannot be read.
     """
     payload = {}
     listener = _record_events_payload(payload)
@@ -392,3 +392,4 @@ def _decode_events(body: str | None) -> list[dict]:
     except json.JSONDecodeError:
         return []
     return document if isinstance(document, list) else []
+

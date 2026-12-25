@@ -8,7 +8,7 @@ requests.
 
 A coupon opens on the market the provider recommends, which for football is a
 result variant carrying a two-goal advantage rather than the plain result, so
-the capture asks the coupon's own market switcher for the match-odds market
+the capture asks the coupon's own market switcher for a plain result market
 before it records anything. Capturing stops at the card checkpoint: the merged
 card documents are written verbatim, and parsing plus storage are a later step
 that reads the file this module returns.
@@ -642,3 +642,4 @@ def _priced_runner_count(card: dict) -> int:
     market = ((card.get("displayRunners") or {}).get("sportsbook") or {}).get("market") or {}
     runners = market.get("sportsbookRunners") or []
     return sum(1 for runner in runners if (runner.get("odds") or {}).get("decimal"))
+

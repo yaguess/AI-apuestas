@@ -1,0 +1,376 @@
+"""
+Find cross-provider arbitrage opportunities in stored quote files.
+
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+import unicodedata
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Iterable
+
+
+def normalize_name(value: str) -> str:
+    """
+    Normalize a team or event name for cross-provider matching.
+
+    Parameters
+    ----------
+    value : str
+        Name to normalize.
+
+    Returns
+    -------
+    str
+        ASCII lowercase name with punctuation removed.
+    """
+    normalized = unicodedata.normalize("NFKD", value or "")
+    normalized = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized)
+    normalized = re.sub(
+        r"\b(fc|sc|cf|club|football|sport|the|de)\b",
+        " ",
+        normalized,
+    )
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def quote_files(data_dir: Path) -> list[Path]:
+    """
+    Find JSONL and CSV quote files below a capture root.
+
+    Parameters
+    ----------
+    data_dir : Path
+        Quote and raw capture root.
+
+    Returns
+    -------
+    list[Path]
+        Quote files, oldest first.
+    """
+    quotes_dir = data_dir / "quotes"
+    if not quotes_dir.is_dir():
+        return []
+    return sorted(
+        (*quotes_dir.rglob("*.jsonl"), *quotes_dir.rglob("*.csv")),
+        key=lambda path: str(path),
+    )
+
+
+def read_jsonl(path: Path) -> Iterable[dict]:
+    """
+    Read quote records from a JSON Lines file.
+
+    Parameters
+    ----------
+    path : Path
+        JSON Lines quote file.
+
+    Returns
+    -------
+    Iterable[dict]
+        Quote records.
+    """
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                yield json.loads(line)
+
+
+def read_csv(path: Path) -> Iterable[dict]:
+    """
+    Read quote records from a CSV file.
+
+    Parameters
+    ----------
+    path : Path
+        CSV quote file.
+
+    Returns
+    -------
+    Iterable[dict]
+        Quote records.
+    """
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        yield from csv.DictReader(handle)
+
+
+def read_file(path: Path) -> Iterable[dict]:
+    """
+    Read quote records from JSONL or CSV.
+
+    Parameters
+    ----------
+    path : Path
+        Quote file.
+
+    Returns
+    -------
+    Iterable[dict]
+        Quote records.
+    """
+    if path.suffix.lower() == ".jsonl":
+        yield from read_jsonl(path)
+    else:
+        yield from read_csv(path)
+
+
+def capture_timestamp(record: dict) -> datetime:
+    """
+    Parse a quote capture timestamp for freshness selection.
+
+    Parameters
+    ----------
+    record : dict
+        Quote record.
+
+    Returns
+    -------
+    datetime
+        Parsed UTC timestamp, or datetime.min for missing values.
+    """
+    value = record.get("captured_at")
+    if not value:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    try:
+        timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            return timestamp.replace(tzinfo=timezone.utc)
+        return timestamp
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def usable_quote_key(record: dict) -> tuple | None:
+    """
+    Build a latest-quote key when a record has usable result odds.
+
+    Parameters
+    ----------
+    record : dict
+        Quote record.
+
+    Returns
+    -------
+    tuple | None
+        Provider/event/selection key, or None for unusable records.
+    """
+    market = str(record.get("market", ""))
+    selection = str(record.get("selection", ""))
+    allowed = (
+        ("home", "draw", "away")
+        if market == "1X2"
+        else ("home", "away")
+    )
+    if market not in ("1X2", "moneyline") or selection not in allowed:
+        return None
+    try:
+        odds = Decimal(str(record.get("odds_decimal")))
+    except Exception:
+        return None
+    if odds <= Decimal("1"):
+        return None
+    home = normalize_name(str(record.get("home_team", "")))
+    away = normalize_name(str(record.get("away_team", "")))
+    if not home or not away:
+        return None
+    return (
+        str(record.get("sport", "")),
+        home,
+        away,
+        str(record.get("provider", "")),
+        selection,
+    )
+
+
+def latest_quotes(data_dir: Path) -> list[dict]:
+    """
+    Load the latest quote for each event/provider/selection.
+
+    Parameters
+    ----------
+    data_dir : Path
+        Quote and raw capture root.
+
+    Returns
+    -------
+    list[dict]
+        Latest usable quote records.
+    """
+    latest: dict[tuple, dict] = {}
+    for path in quote_files(data_dir):
+        for record in read_file(path):
+            key = usable_quote_key(record)
+            if key is None:
+                continue
+            if key not in latest or capture_timestamp(record) >= capture_timestamp(latest[key]):
+                latest[key] = record
+    return list(latest.values())
+
+
+def event_quotes(quotes: Iterable[dict]) -> dict[tuple, list[dict]]:
+    """
+    Group quotes by normalized event and market.
+
+    Parameters
+    ----------
+    quotes : Iterable[dict]
+        Quote records.
+
+    Returns
+    -------
+    dict[tuple, list[dict]]
+        Event keys mapped to quote records.
+    """
+    grouped: dict[tuple, list[dict]] = {}
+    for record in quotes:
+        key = (
+            str(record.get("sport", "")),
+            normalize_name(str(record.get("home_team", ""))),
+            normalize_name(str(record.get("away_team", ""))),
+            str(record.get("market", "")),
+        )
+        grouped.setdefault(key, []).append(record)
+    return grouped
+
+
+def opportunity_for_event(event: tuple, records: list[dict]) -> dict | None:
+    """
+    Build an opportunity for one event if a cross-provider arb exists.
+
+    Parameters
+    ----------
+    event : tuple
+        Normalized sport, teams, and market key.
+    records : list[dict]
+        Quotes belonging to the event.
+
+    Returns
+    -------
+    dict | None
+        Opportunity record, or None.
+    """
+    sport, home, away, market = event
+    selections = ("home", "draw", "away") if market == "1X2" else ("home", "away")
+    best: dict[str, tuple[Decimal, str]] = {}
+    providers: set[str] = set()
+    for record in records:
+        selection = str(record.get("selection", ""))
+        if selection not in selections:
+            continue
+        odds = Decimal(str(record.get("odds_decimal")))
+        provider = str(record.get("provider", ""))
+        providers.add(provider)
+        if selection not in best or odds > best[selection][0]:
+            best[selection] = (odds, provider)
+    if set(best) != set(selections) or len(providers) < 2:
+        return None
+    implied_sum = sum(
+        (Decimal(1) / best[selection][0] for selection in selections),
+        Decimal(0),
+    )
+    if implied_sum >= Decimal(1):
+        return None
+    return {
+        "sport": sport,
+        "home": home,
+        "away": away,
+        "market": market,
+        "implied_sum": implied_sum,
+        "gross_roi": Decimal(1) / implied_sum - Decimal(1),
+        "best": best,
+    }
+
+
+def find_opportunities(quotes: Iterable[dict]) -> list[dict]:
+    """
+    Find complete cross-provider result markets with positive gross margin.
+
+    Parameters
+    ----------
+    quotes : Iterable[dict]
+        Latest quote records.
+
+    Returns
+    -------
+    list[dict]
+        Opportunity records sorted by gross margin descending.
+    """
+    opportunities: list[dict] = []
+    for (sport, home, away, market), records in event_quotes(quotes).items():
+        opportunity = opportunity_for_event((sport, home, away, market), records)
+        if opportunity is not None:
+            opportunities.append(opportunity)
+    return sorted(opportunities, key=lambda item: item["gross_roi"], reverse=True)
+
+
+def print_opportunities(opportunities: list[dict]) -> None:
+    """
+    Print arbitrage opportunities in a concise table.
+
+    Parameters
+    ----------
+    opportunities : list[dict]
+        Opportunity records.
+    """
+    if not opportunities:
+        print("No cross-provider arbitrage opportunities found.")
+        return
+    print(f"Found {len(opportunities)} cross-provider opportunity(s):")
+    for opportunity in opportunities:
+        odds_text = " | ".join(
+            f"{selection}={odds:.2f}@{provider}"
+            for selection, (odds, provider) in opportunity["best"].items()
+        )
+        print(
+            f"- {opportunity['home']} v {opportunity['away']} "
+            f"[{opportunity['sport']} / {opportunity['market']}] "
+            f"{odds_text}; implied sum={opportunity['implied_sum']:.6f}; "
+            f"gross margin={opportunity['gross_roi'] * 100:.3f}%"
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """
+    Build the arbitrage scanner command-line parser.
+
+    Returns
+    -------
+    argparse.ArgumentParser
+        Configured parser.
+    """
+    parser = argparse.ArgumentParser(
+        description="Scan stored provider quotes for cross-provider arbitrage."
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path("scrap_providers") / "data",
+    )
+    return parser
+
+
+def main() -> int:
+    """
+    Scan stored quotes and print opportunities.
+
+    Returns
+    -------
+    int
+        Zero after successful analysis.
+    """
+    args = build_parser().parse_args()
+    opportunities = find_opportunities(latest_quotes(args.data_dir))
+    print_opportunities(opportunities)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

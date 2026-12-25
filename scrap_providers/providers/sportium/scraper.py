@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
@@ -42,17 +43,22 @@ DEFAULT_URL = f"{BASE_URL}/apuestas/deporte"
 # Format: Absolute path without a trailing slash.
 SPORTS_PATH = "/apuestas/sports"
 
-# What: Day filters a sport listing accepts in its route.
-# Business rule: Each filter is a separate page of the same sport; ``today``
-# covers sports the wider window omits, and ``48h`` adds the next day's and
-# further competitions, so both are walked and the duplicate events merged.
-# Format: Ordered tuple of route segments appended to a sport route.
-LISTING_DAY_FILTERS = ("today", "48h")
+# What: Path suffix of a sport's same-day listing page.
+# Use case: Today's listing renders every competition and match of one sport.
+# Format: Absolute path suffix without a leading slash.
+TODAY_PATH_SUFFIX = "/matches/today"
 
-# What: Path template of a sport's listing page for one day filter.
-# Use case: Builds the route a fast capture walks per sport and day.
-# Format: Format string taking the sport slug then the day filter.
-SPORT_LISTING_PATH_TEMPLATE = f"{SPORTS_PATH}/{{sport}}/matches/{{day}}"
+# What: Path segment that marks a competition route.
+# Use case: Competition links are discovered by this segment and visited
+# individually so a deep capture reaches more than the sport highlights.
+# Format: Absolute path segment with surrounding slashes.
+COMPETITION_PATH_SEGMENT = "/competitions/"
+
+# What: Path segment that marks a per-sport route.
+# Use case: The sport slug is read from a competition link so each captured
+# group is attributed the right sport.
+# Format: Absolute path segment with surrounding slashes.
+SPORT_PATH_SEGMENT = "/sports/"
 
 # What: CSS selector for a rendered event group.
 # Use case: One group per competition is captured together with its header.
@@ -70,6 +76,12 @@ SPORT_ITEM_SELECTOR = '[data-testid^="ta-SportItem-"]'
 # instead of a name, and this subtitle is where the name actually is.
 # Format: CSS attribute selector.
 PAGE_SUBTITLE_SELECTOR = '[data-testid="ta-subTitleText"]'
+
+# What: CSS selector for links to individual competitions.
+# Use case: Deep captures follow these links to list every match of a
+# competition rather than only the highlighted ones.
+# Format: CSS attribute selector.
+COMPETITION_LINK_SELECTOR = 'a[href*="/competitions/"]'
 
 # What: Sport test-id prefix stripped to read a sport slug.
 # Use case: Turns the navigation entry's test id into the route slug.
@@ -99,17 +111,18 @@ BROWSER_TIMEZONE = "Europe/Madrid"
 # Units: Milliseconds.
 CONSENT_CLICK_TIMEOUT_MS = 3_000
 
+# What: Default number of competitions captured per sport.
+# Business rule: A bound keeps one capture from spending an unbounded amount of
+# time on a sport with hundreds of competitions, while still reaching far more
+# matches than the sport highlights.
+# Units: Count of competitions.
+DEFAULT_MAX_COMPETITIONS_PER_SPORT = 4
+
 # What: Pause after a page renders before its groups are read.
 # Business rule: The widget fills the coupon after load, so an immediate read
 # would capture an empty list.
 # Units: Milliseconds.
 RENDER_PAUSE_MS = 2_500
-
-# What: Timeout for a listing page to render its first competition group.
-# Business rule: Rendering takes about four seconds when a listing has events, so
-# a much longer wait only delays sports that genuinely have none.
-# Units: Milliseconds.
-GROUP_RENDER_TIMEOUT_MS = 12_000
 
 # What: Pause after expanding one round of collapsed competition groups.
 # Business rule: A group's events are only created once its header is activated,
@@ -134,6 +147,7 @@ def scrape_sportium(
     headless: bool = True,
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
     url: str = DEFAULT_URL,
+    max_competitions_per_sport: int = DEFAULT_MAX_COMPETITIONS_PER_SPORT,
 ) -> tuple[Path, str]:
     """
     Capture public Sportium sport pages and save the raw HTML.
@@ -148,6 +162,8 @@ def scrape_sportium(
         Maximum wait in milliseconds for navigation and DOM operations.
     url : str
         Sportium page URL to open.
+    max_competitions_per_sport : int
+        Greatest number of competitions to capture for one sport.
 
     Returns
     -------
@@ -171,7 +187,7 @@ def scrape_sportium(
             )
             page = context.new_page()
             page.set_default_timeout(timeout_ms)
-            html = _capture_pages(page, url, timeout_ms)
+            html = _capture_pages(page, url, timeout_ms, max_competitions_per_sport)
             final_url = page.url
         finally:
             browser.close()
@@ -180,9 +196,9 @@ def scrape_sportium(
     return raw_path, final_url
 
 
-def _capture_pages(page: Page, url: str, timeout_ms: int) -> str:
+def _capture_pages(page: Page, url: str, timeout_ms: int, max_per_sport: int) -> str:
     """
-    Capture every public sport listing reachable from the sports hub.
+    Capture the sport hub plus every reachable competition of each sport.
 
     Parameters
     ----------
@@ -192,6 +208,8 @@ def _capture_pages(page: Page, url: str, timeout_ms: int) -> str:
         Sportium page URL to open first.
     timeout_ms : int
         Maximum wait in milliseconds for navigation and DOM operations.
+    max_per_sport : int
+        Greatest number of competitions to capture for one sport.
 
     Returns
     -------
@@ -208,6 +226,7 @@ def _capture_pages(page: Page, url: str, timeout_ms: int) -> str:
     _accept_consent(page)
     _await_sport_navigation(page, timeout_ms)
     parts = _capture_sport_pages(page, timeout_ms)
+    parts.extend(_capture_competition_pages(page, timeout_ms, max_per_sport))
     if not parts:
         raise SportiumScrapeError("No event groups were rendered on any captured page")
     return _wrap_groups(parts)
@@ -241,7 +260,7 @@ def _await_sport_navigation(page: Page, timeout_ms: int) -> None:
 
 def _capture_sport_pages(page: Page, timeout_ms: int) -> list[str]:
     """
-    Capture the day listings of every sport the page advertises.
+    Capture today's listing of every sport the page advertises.
 
     Parameters
     ----------
@@ -257,23 +276,50 @@ def _capture_sport_pages(page: Page, timeout_ms: int) -> list[str]:
     """
     parts: list[str] = []
     for slug in _discover_sport_slugs(page):
-        for day in LISTING_DAY_FILTERS:
-            parts.extend(_capture_one_sport(page, slug, day, timeout_ms))
+        parts.extend(_capture_one_sport(page, slug, timeout_ms))
     return parts
 
 
-def _capture_one_sport(page: Page, slug: str, day: str, timeout_ms: int) -> list[str]:
+def _capture_competition_pages(
+    page: Page, timeout_ms: int, max_per_sport: int
+) -> list[str]:
     """
-    Capture one sport's listing for one day filter.
+    Capture the competitions linked from the sport listings.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page used for the capture.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+    max_per_sport : int
+        Greatest number of competitions to capture for one sport.
+
+    Returns
+    -------
+    list[str]
+        One marked wrapper per rendered event group.
+    """
+    parts: list[str] = []
+    captured: dict[str, int] = {}
+    for sport, href in _discover_competition_routes(page):
+        if captured.get(sport, 0) >= max_per_sport:
+            continue
+        captured[sport] = captured.get(sport, 0) + 1
+        parts.extend(_capture_one_competition(page, sport, href, timeout_ms))
+    return parts
+
+
+def _capture_one_sport(page: Page, slug: str, timeout_ms: int) -> list[str]:
+    """
+    Capture one sport's same-day listing.
 
     Parameters
     ----------
     page : Page
         Browser page used for the capture.
     slug : str
-        Sport route slug discovered from the hub.
-    day : str
-        Day filter accepted by the listing route.
+        Sport route slug discovered from the page.
     timeout_ms : int
         Maximum wait in milliseconds for navigation and DOM operations.
 
@@ -284,13 +330,44 @@ def _capture_one_sport(page: Page, slug: str, day: str, timeout_ms: int) -> list
 
     Note
     ----
-    A sport or day that is unavailable or slow is skipped instead of failing the
+    A sport that is unavailable or slow is skipped instead of failing the
     capture, so one bad route cannot discard the rest of the run.
     """
-    path = SPORT_LISTING_PATH_TEMPLATE.format(sport=slug, day=day)
-    if not _goto(page, f"{BASE_URL}{path}", timeout_ms):
+    if not _goto(page, f"{BASE_URL}{SPORTS_PATH}/{slug}{TODAY_PATH_SUFFIX}", timeout_ms):
         return []
     return _capture_rendered_groups(page, slug, timeout_ms)
+
+
+def _capture_one_competition(
+    page: Page, sport: str, href: str, timeout_ms: int
+) -> list[str]:
+    """
+    Capture one competition's full match list.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page used for the capture.
+    sport : str
+        Sport route slug the competition belongs to.
+    href : str
+        Root-relative competition route discovered from the page.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    list[str]
+        One marked wrapper per rendered event group.
+
+    Note
+    ----
+    A competition that is unavailable or slow is skipped instead of failing the
+    capture, so one bad route cannot discard the rest of the run.
+    """
+    if not _goto(page, f"{BASE_URL}{href}", timeout_ms):
+        return []
+    return _capture_rendered_groups(page, sport, timeout_ms)
 
 
 def _capture_rendered_groups(page: Page, sport: str, timeout_ms: int) -> list[str]:
@@ -333,18 +410,19 @@ def _await_groups(page: Page, timeout_ms: int) -> None:
     page : Page
         Browser page holding the coupon.
     timeout_ms : int
-        Navigation budget, used only when it is tighter than the render budget.
+        Maximum wait in milliseconds for a group to appear.
 
     Note
     ----
-    The widget builds the coupon after the document loads, which takes a few
-    seconds, so reading groups immediately finds none and the whole page would be
-    skipped. A page that genuinely has no coupon is not an error, so the wait is
-    bounded and swallowed.
+    The widget builds the coupon after the document loads, which takes several
+    seconds, so reading groups immediately finds none and the whole page would
+    be skipped. A page that genuinely has no coupon is not an error, so the wait
+    is bounded and swallowed.
     """
-    budget = min(timeout_ms, GROUP_RENDER_TIMEOUT_MS)
     try:
-        page.locator(EVENT_GROUP_SELECTOR).first.wait_for(state="attached", timeout=budget)
+        page.locator(EVENT_GROUP_SELECTOR).first.wait_for(
+            state="attached", timeout=timeout_ms
+        )
     except PlaywrightTimeoutError:
         return
 
@@ -481,6 +559,57 @@ def _discover_sport_slugs(page: Page) -> list[str]:
         SPORT_ITEM_PREFIX,
     )
     return list(slugs)
+
+
+def _discover_competition_routes(page: Page) -> list[tuple[str, str]]:
+    """
+    Read the competition routes linked from the current page.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding competition links.
+
+    Returns
+    -------
+    list[tuple[str, str]]
+        Unique sport slug and root-relative route pairs in link order.
+    """
+    hrefs = page.locator(COMPETITION_LINK_SELECTOR).evaluate_all(
+        """nodes => [...new Set(nodes
+            .map(node => node.getAttribute('href'))
+            .filter(href => href))]"""
+    )
+    routes = (_route_of(href) for href in hrefs)
+    return [route for route in routes if route is not None]
+
+
+def _route_of(href: str) -> tuple[str, str] | None:
+    """
+    Split a competition link into its sport slug and route.
+
+    Parameters
+    ----------
+    href : str
+        Link target discovered on the page.
+
+    Returns
+    -------
+    tuple[str, str] or None
+        Sport slug and root-relative route, or None for another kind of link.
+
+    Note
+    ----
+    Anything that is not a per-sport competition route is dropped, which keeps
+    unrelated navigation links out of the crawl.
+    """
+    path = urlparse(href).path
+    if SPORT_PATH_SEGMENT not in path or COMPETITION_PATH_SEGMENT not in path:
+        return None
+    sport = path.split(SPORT_PATH_SEGMENT, 1)[1].split("/", 1)[0]
+    if not sport:
+        return None
+    return sport, path
 
 
 def _goto(page: Page, url: str, timeout_ms: int) -> bool:

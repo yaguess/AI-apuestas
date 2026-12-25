@@ -1,13 +1,11 @@
-﻿"""PAF public pre-match result-market scraper."""
+"""Shared error types for the PAF scraper."""
 
-from ...common_functions.models import Quote
-from .errors import PafError, PafParseError
-from .parser import parse_captured_events
+from __future__ import annotations
 
-__all__ = [
-    "PafError",
-    "PafParseError",
-    "Quote",
-    "parse_captured_events",
-]
 
+class PafError(RuntimeError):
+    """A capture or parse step failed."""
+
+
+class PafParseError(ValueError):
+    """The payload no longer provides trustworthy result quotes."""

@@ -170,10 +170,12 @@ UNAVAILABLE_PRICE_PATTERN = re.compile(r"^[-\u2013\u2014]+$")
 SPORT_BY_SLUG = {
     "futbol": "football",
     "futbol-americano": "american_football",
+    "futsal": "futsal",
     "baloncesto": "basketball",
     "tenis": "tennis",
     "balonmano": "handball",
     "voleibol": "volleyball",
+    "waterpolo": "water_polo",
     "hockey-sobre-hielo": "ice_hockey",
     "beisbol": "baseball",
     "dardos": "darts",
@@ -181,13 +183,13 @@ SPORT_BY_SLUG = {
     "tenis-de-mesa": "table_tennis",
     "boxeo": "boxing",
     "artes-marciales-mixtas": "mma",
-    "ciclismo": "cycling",
-    "golf": "golf",
     "esports": "esports",
     "formula-1": "formula_1",
     "deportes-de-motor": "motorsports",
     "cricket": "cricket",
     "rugby": "rugby_union",
+    "rugby-union": "rugby_union",
+    "rugby-league": "rugby_league",
     "bandy": "bandy",
     "floorball": "floorball",
     "billar": "billiards",
@@ -195,6 +197,9 @@ SPORT_BY_SLUG = {
     "deportes-gaelicos": "gaelic_games",
     "discgolf": "disc_golf",
     "deportes-de-invierno": "winter_sports",
+    "lacrosse": "lacrosse",
+    "reglas-australianas": "australian_football",
+    "speedway": "speedway",
 }
 
 
@@ -538,15 +543,11 @@ def _event_context(
     label = _kickoff_labels(event)
     if label is None:
         return None
-    date_label, event_time = label
-    participants = [_clean_text(node.get_text()) for node in event.select(PARTICIPANT_SELECTOR)]
-    if not participants:
+    participants = _participant_names(event)
+    if participants is None:
         return None
-    if len(participants) != 2:
-        raise BetssonParseError(f"Expected two participants; got {len(participants)}")
+    date_label, event_time = label
     home, away = participants
-    if not home or not away:
-        raise BetssonParseError("An event contains an empty participant name")
     competition = _clean_text(_first_text(event.select_one(COMPETITION_SELECTOR)))
     return EventContext(
         sport=sport,
@@ -560,6 +561,37 @@ def _event_context(
         captured_at=captured_at,
         raw_file=raw_file,
     )
+
+
+def _participant_names(event: Tag) -> tuple[str, str] | None:
+    """
+    Read the two participant names of an event row.
+
+    Parameters
+    ----------
+    event : bs4.element.Tag
+        Event row to read.
+
+    Returns
+    -------
+    tuple[str, str] or None
+        Home and away participant names, or None when the row names none.
+
+    Raises
+    ------
+    BetssonParseError
+        If the row names a number of participants other than two, or a
+        participant name is blank.
+    """
+    participants = [_clean_text(node.get_text()) for node in event.select(PARTICIPANT_SELECTOR)]
+    if not participants:
+        return None
+    if len(participants) != 2:
+        raise BetssonParseError(f"Expected two participants; got {len(participants)}")
+    home, away = participants
+    if not home or not away:
+        raise BetssonParseError("An event contains an empty participant name")
+    return home, away
 
 
 def _first_text(node: Tag | None) -> str:
@@ -884,3 +916,4 @@ def parse_and_store(
         raise BetssonError(f"{exc}{suffix}") from exc
     quotes_path = append_quotes(data_dir, quotes, captured_at, output_format)
     return quotes, quotes_path
+

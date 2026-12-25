@@ -1,4 +1,4 @@
-""CLI: python -m scrap_providers.betsson [options]."""
+"""CLI: python -m scrap_providers.betsson [options]."""
 
 from __future__ import annotations
 

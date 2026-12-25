@@ -2,11 +2,14 @@
 
 Betsson renders its coupon with an Angular micro front end that keeps the event
 table inside shadow roots, so a plain page dump holds none of the odds. This
-capture walks the public sports hub, every sport route the navigation advertises,
-and every competition route those pages link to, asks each page for its
-pre-match view, and serializes every rendered event row with its shadow content
-inlined, which is the only way the coupon reaches the raw HTML checkpoint.
-Parsing and storage are a later step that reads the file this module returns.
+capture walks the public sports hub, every sport route the navigation advertises
+(including the sports a walked page reveals on top of the hub's catalogue), and
+every competition route those pages link to, asks each page for its pre-match
+view before reading it, opens the all-leagues view to reach the competitions a
+sport page does not highlight, and serializes every rendered event row with its
+shadow content inlined, which is the only way the coupon reaches the raw HTML
+checkpoint. Parsing and storage are a later step that reads the file this module
+returns.
 """
 
 from __future__ import annotations
@@ -15,7 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import BrowserContext, Page, Response, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
@@ -23,6 +27,7 @@ from .errors import BetssonError
 from .parser import (
     EVENT_SELECTOR,
     GROUP_ATTRIBUTE,
+    IN_PLAY_CLASS,
     SOURCE_ATTRIBUTE,
     SPORT_ATTRIBUTE,
 )
@@ -52,10 +57,17 @@ DEFAULT_URL = f"{BASE_URL}{SPORTS_PATH}"
 PREMATCH_TAB_SELECTOR = '[test-id="tab.prematch"]'
 
 # What: CSS selector for the live-and-upcoming control of the other tab set.
-# Business rule: The site serves two tab sets, and this one is the wide view that
-# lists upcoming events when a dedicated pre-match control is absent.
+# Business rule: The site serves two tab sets, and this control is the one that
+# restores the upcoming rows a live-only default view hides.
 # Format: CSS attribute selector.
 UPCOMING_TAB_SELECTOR = '[test-id="tab.liveAndUpcoming"]'
+
+# What: CSS selector for the control that lists every competition of a sport.
+# Business rule: A sport page advertises only the competitions it highlights
+# until this control is activated, so the wide walk asks for it and reaches the
+# rest of the sport's coupon.
+# Format: CSS attribute selector.
+ALL_LEAGUES_TAB_SELECTOR = '[test-id="tab.allLeagues"]'
 
 # What: CSS selector for the link that names the event of a rendered row.
 # Business rule: Betsson states the sport and competition of an event only in
@@ -109,29 +121,29 @@ ROW_RENDER_TIMEOUT_MS = 25_000
 # Units: Milliseconds.
 RENDER_POLL_MS = 2_000
 
-# What: Pause after activating a page's pre-match or league view.
-# Business rule: Each activation re-renders the whole event table, so the next
-# read needs a moment before it can see the second render.
+# What: Timeout for a page's competition list to finish rendering.
+# Business rule: The all-leagues view builds its list in batches as well, so its
+# routes are polled until they stop growing instead of being read once.
+# Units: Milliseconds.
+ROUTE_RENDER_TIMEOUT_MS = 20_000
+
+# What: Pause after activating a page's pre-match or upcoming view.
+# Business rule: Each activation re-renders the event table, so the next read
+# needs a moment before it can see the second render.
 # Units: Milliseconds.
 VIEW_SWITCH_PAUSE_MS = 3_000
 
 # What: Timeout for a re-rendered event table to settle.
-# Business rule: A view switch is expected to finish quickly; a longer wait
-# would only repeat the budget of the initial render.
+# Business rule: A view switch is expected to finish quickly, so this stays
+# shorter than the initial render budget.
 # Units: Milliseconds.
 VIEW_SETTLE_TIMEOUT_MS = 15_000
 
 # What: Pause after each sequential navigation.
 # Business rule: Keeps the walk polite towards the public site, which serves
-# every page from the same origin without a rate limit.
+# every page from one origin without a documented rate limit.
 # Units: Milliseconds.
 NAVIGATION_PAUSE_MS = 1_000
-
-# What: Pause after expanding a page's league list.
-# Business rule: The list renders its competitions after activation, so the
-# links are only readable once it has settled.
-# Units: Milliseconds.
-LEAGUE_PAUSE_MS = 4_000
 
 # What: Greatest number of sport pages walked in one capture.
 # Business rule: Every sport the navigation advertises is walked, and this bound
@@ -145,9 +157,10 @@ MAX_CAPTURED_SPORTS = 120
 # Units: Count of pages.
 MAX_CAPTURED_COMPETITIONS = 240
 
-# What: Sport whose competitions are offered as event groups on the hub.
-# Business rule: The hub renders football's competitions as a list of leagues,
-# so that one sport is expanded before its competition routes are read.
+# What: Sport whose competitions the hub offers as a league list.
+# Business rule: The hub renders football's competitions as event groups, and
+# the walk reads that sport's competition routes from the hub as well as from
+# the sport page itself.
 # Format: Lowercase provider route slug.
 PRIMARY_SPORT_SLUG = "futbol"
 
@@ -192,15 +205,15 @@ class CaptureTarget(NamedTuple):
     ----------
     route : str
         Sports-prefix-relative route, such as ``futbol`` or
-        ``baloncesto/nba/nba``.
+        ``baloncesto/nba/nba``; an empty route means the hub.
     sport : str
         Provider sport slug the page belongs to, used as the sport fallback for
         a row that names no event link.
 
     Note
     ----
-    Keeping the pair together lets one page walker serve both the sport and the
-    competition stage without re-deriving the slug from the route.
+    Keeping the pair together lets one page walker serve the hub, the sport, and
+    the competition stages without re-deriving the slug from the route.
     """
 
     route: str
@@ -301,14 +314,14 @@ def _capture_walk(
     all_pages: bool,
 ) -> list[str]:
     """
-    Walk the hub and, when asked, every sport and competition the hub exposes.
+    Walk the hub and, when asked, every sport and competition it exposes.
 
     Parameters
     ----------
     context : BrowserContext
         Browser context the pages are created in.
     url : str
-        Betsson hub URL whose rendered links name the public routes.
+        Betsson hub URL to open and to read the public routes from.
     timeout_ms : int
         Maximum wait in milliseconds for navigation and DOM operations.
     all_pages : bool
@@ -321,27 +334,157 @@ def _capture_walk(
 
     Note
     ----
-    The hub is always read, because it is the one page that renders the popular
-    pre-match events of every sport, including the ones whose own page serves a
-    live-only table in a given session.
+    The hub is always read first, because its pre-match view names every sport
+    and the popular pre-match events of each, including the sports whose own
+    page serves a live-only table in a given session.
     """
-    groups = _capture_target(context, CaptureTarget("", ""), url, timeout_ms)
+    groups, hub_routes = _visit_page(context, CaptureTarget("", ""), url, timeout_ms)
     if not all_pages:
         return groups
-    targets = _discover_targets(context, url, timeout_ms)
-    for target in targets:
-        groups.extend(_capture_target(context, target, url, timeout_ms))
+    sport_groups, sport_competitions = _capture_sports(
+        context, _sport_routes(hub_routes), url, timeout_ms
+    )
+    groups.extend(sport_groups)
+    competitions = _unique(_competition_routes(hub_routes, PRIMARY_SPORT_SLUG) + sport_competitions)
+    groups.extend(_capture_competitions(context, competitions, url, timeout_ms))
     return groups
 
 
-def _capture_target(
+def _capture_sports(
+    context: BrowserContext,
+    seeds: list[str],
+    url: str,
+    timeout_ms: int,
+) -> tuple[list[str], list[str]]:
+    """
+    Walk every sport page the navigation advertises.
+
+    Parameters
+    ----------
+    context : BrowserContext
+        Browser context the pages are created in.
+    seeds : list[str]
+        Sport route slugs discovered so far.
+    url : str
+        Betsson hub URL used when a target is the hub itself.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    tuple[list[str], list[str]]
+        Captured event row wrappers and every competition route the sport pages
+        advertised.
+
+    Note
+    ----
+    Each sport page repeats the site's whole sport navigation, so the sports it
+    reveals are walked as well: a hub session that renders a partial catalogue
+    still reaches the sports that session omitted. A sport that is slow or out
+    of season is skipped instead of failing the capture.
+    """
+    groups: list[str] = []
+    competitions: list[str] = []
+    pending = _unique(seeds)[:MAX_CAPTURED_SPORTS]
+    for sport in pending:
+        sport_groups, sport_competitions, revealed = _walk_sport(context, sport, url, timeout_ms)
+        groups.extend(sport_groups)
+        competitions.extend(sport_competitions)
+        _queue_sports(pending, revealed)
+    return groups, competitions
+
+
+def _walk_sport(
+    context: BrowserContext,
+    sport: str,
+    url: str,
+    timeout_ms: int,
+) -> tuple[list[str], list[str], list[str]]:
+    """
+    Read one sport page and report the routes its navigation advertises.
+
+    Parameters
+    ----------
+    context : BrowserContext
+        Browser context the page is created in.
+    sport : str
+        Sport route slug to open.
+    url : str
+        Betsson hub URL used when a target is the hub itself.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    tuple[list[str], list[str], list[str]]
+        Captured event row wrappers, the competition routes of the sport, and
+        every sport route the page revealed.
+    """
+    groups, links = _visit_page(context, CaptureTarget(sport, sport), url, timeout_ms)
+    return groups, _competition_routes(links, sport), _sport_routes(links)
+
+
+def _queue_sports(pending: list[str], revealed: list[str]) -> None:
+    """
+    Add newly revealed sports to the walk queue, within the capture's bound.
+
+    Parameters
+    ----------
+    pending : list[str]
+        Sports still to walk, extended in place.
+    revealed : list[str]
+        Sport routes the last walked page advertised.
+    """
+    pending.extend(route for route in revealed if route not in pending)
+    del pending[MAX_CAPTURED_SPORTS:]
+
+
+def _capture_competitions(
+    context: BrowserContext,
+    competitions: list[str],
+    url: str,
+    timeout_ms: int,
+) -> list[str]:
+    """
+    Walk every competition page the discovered routes name.
+
+    Parameters
+    ----------
+    context : BrowserContext
+        Browser context the pages are created in.
+    competitions : list[str]
+        Competition routes discovered from the hub and the sport pages.
+    url : str
+        Betsson hub URL used when a target is the hub itself.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    list[str]
+        One marked wrapper per captured event row.
+
+    Note
+    ----
+    A competition page is a strict pre-match listing, which is what makes the
+    walk independent of the tab set a sport page happens to serve.
+    """
+    groups: list[str] = []
+    for route in competitions[:MAX_CAPTURED_COMPETITIONS]:
+        target = CaptureTarget(route, _sport_of_route(route))
+        competition_groups, _links = _visit_page(context, target, url, timeout_ms)
+        groups.extend(competition_groups)
+    return groups
+
+
+def _visit_page(
     context: BrowserContext,
     target: CaptureTarget,
     hub_url: str,
     timeout_ms: int,
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     """
-    Capture the pre-match coupon of one target on a page of its own.
+    Read one page's pre-match coupon and the public routes it links to.
 
     Parameters
     ----------
@@ -356,64 +499,194 @@ def _capture_target(
 
     Returns
     -------
-    list[str]
-        One marked wrapper per rendered event row, empty when none rendered.
+    tuple[list[str], list[str]]
+        Captured event row wrappers and the sportsbook routes the page links to.
 
     Note
     ----
-    Every target is read in a fresh page: reusing one page across the walk makes
-    the coupon render unreliably, which silently loses whole routes. A route
-    that is unavailable or slow is skipped instead of failing the capture.
+    Each target is read in a page of its own: reusing one page across the walk
+    makes the coupon render unreliably, which silently loses whole routes. The
+    rows are read before the all-leagues view is opened, because that view
+    replaces the event table with a competition list.
     """
     navigation = hub_url if not target.route else f"{BASE_URL}{SPORTS_PATH}/{target.route}"
     page = context.new_page()
     page.set_default_timeout(timeout_ms)
     try:
         if not _goto(page, navigation, timeout_ms):
-            return []
-        page.wait_for_timeout(NAVIGATION_PAUSE_MS)
-        _await_rows(page, timeout_ms)
-        _select_prematch(page, timeout_ms)
-        return _capture_rows(page, target.sport)
+            return [], []
+        _show_prematch_coupon(page, timeout_ms)
+        groups = _capture_rows(page, target.sport)
+        routes = _unique(_read_page_routes(page) + _widen_competition_routes(page, timeout_ms))
+        return groups, routes
     finally:
         page.close()
 
 
-def _discover_targets(context: BrowserContext, url: str, timeout_ms: int) -> list[CaptureTarget]:
+def _show_prematch_coupon(page: Page, timeout_ms: int) -> None:
     """
-    Enumerate the sport and competition routes the site navigation exposes.
+    Wait for a page's coupon and ask it for its widest pre-match view.
 
     Parameters
     ----------
-    context : BrowserContext
-        Browser context the discovery pages are created in.
-    url : str
-        Betsson hub URL to read.
+    page : Page
+        Browser page holding the coupon.
     timeout_ms : int
         Maximum wait in milliseconds for navigation and DOM operations.
 
+    Note
+    ----
+    Some sport sessions answer with an in-play-only table whatever the tab set,
+    so the view is asked for again when it renders no pre-match row at all.
+    """
+    page.wait_for_timeout(NAVIGATION_PAUSE_MS)
+    _await_rows(page, timeout_ms)
+    _select_prematch(page, timeout_ms)
+    _restore_prematch_rows(page, timeout_ms)
+
+
+def _restore_prematch_rows(page: Page, timeout_ms: int) -> bool:
+    """
+    Ask a page again for its upcoming view when it renders no pre-match row.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the coupon.
+    timeout_ms : int
+        Maximum wait in milliseconds for the view to render.
+
     Returns
     -------
-    list[CaptureTarget]
-        Every sport route first, then every competition route, without repeats.
+    bool
+        True when the page ends up showing at least one pre-match row.
 
     Note
     ----
-    The walk visits each sport page and reads its links, because neither the hub
-    nor a single page lists all of a sport's competitions. A route that never
-    loads contributes only itself to the enumeration and is dropped early.
+    A live-only table yields no quote, so re-requesting the view is what keeps a
+    sport page that served only live rows from silently contributing nothing. A
+    page that rendered no row at all is a route without a coupon rather than a
+    live-only view, so it is left alone.
     """
-    routes = _read_routes(context, url, timeout_ms)
-    sports = _sport_routes(routes)[:MAX_CAPTURED_SPORTS]
-    competition_routes: list[str] = list(_competition_routes(routes))
-    for sport in sports:
-        routes_on_page = _read_route_page(context, sport, timeout_ms)
-        competition_routes.extend(_competition_routes(routes_on_page, sport))
-    targets = [CaptureTarget(sport, sport) for sport in sports]
-    targets.extend(
-        CaptureTarget(route, _sport_of_route(route)) for route in _unique(competition_routes)
-    )
-    return targets[: MAX_CAPTURED_SPORTS + MAX_CAPTURED_COMPETITIONS]
+    if _prematch_row_count(page) > 0:
+        return True
+    if _row_count(page) == 0:
+        return False
+    for selector in (UPCOMING_TAB_SELECTOR, PREMATCH_TAB_SELECTOR):
+        if _request_prematch_view(page, selector, timeout_ms):
+            return True
+    return False
+
+
+def _request_prematch_view(page: Page, selector: str, timeout_ms: int) -> bool:
+    """
+    Activate one view control and report whether pre-match rows appear.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the coupon.
+    selector : str
+        CSS selector of the view control to activate.
+    timeout_ms : int
+        Maximum wait in milliseconds for the view to render.
+
+    Returns
+    -------
+    bool
+        True when the control was activated and the coupon then showed at least
+        one pre-match row.
+    """
+    if not _click_in_shadow(page, selector):
+        return False
+    page.wait_for_timeout(VIEW_SWITCH_PAUSE_MS)
+    _await_rows(page, min(timeout_ms, VIEW_SETTLE_TIMEOUT_MS))
+    return _prematch_row_count(page) > 0
+
+
+def _prematch_row_count(page: Page) -> int:
+    """
+    Count the event rows of a page that are not in play.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the coupon.
+
+    Returns
+    -------
+    int
+        Number of rendered pre-match event rows, zero when the page shows only
+        in-play rows or none at all.
+
+    Note
+    ----
+    The coupon lives inside shadow roots, so the rows are counted by a script
+    that walks them instead of by a light-DOM query that would find none.
+    """
+    return int(page.evaluate(COUNT_PREMATCH_ROWS_SCRIPT))
+
+
+def _widen_competition_routes(page: Page, timeout_ms: int) -> list[str]:
+    """
+    Read the competition routes of a page's all-leagues view.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the rendered navigation.
+    timeout_ms : int
+        Maximum wait in milliseconds for the view to render.
+
+    Returns
+    -------
+    list[str]
+        Unique sportsbook routes that view links to, empty when the page offers
+        no such view.
+
+    Note
+    ----
+    A sport page only links to the competitions it highlights until this view is
+    opened, so opening it is what makes the walk reach the whole sport instead
+    of a sample of it.
+    """
+    if not _click_in_shadow(page, ALL_LEAGUES_TAB_SELECTOR):
+        return []
+    return _await_routes(page, timeout_ms)
+
+
+def _await_routes(page: Page, timeout_ms: int) -> list[str]:
+    """
+    Wait until a page's sportsbook links stop arriving.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the rendered navigation.
+    timeout_ms : int
+        Maximum wait in milliseconds for the links to settle.
+
+    Returns
+    -------
+    list[str]
+        Unique routes read once the link list stopped growing.
+
+    Note
+    ----
+    The all-leagues view appends its competitions in batches, so reading it once
+    would capture only the first batch and silently lose the rest.
+    """
+    budget = min(timeout_ms, ROUTE_RENDER_TIMEOUT_MS)
+    elapsed = 0
+    previous: list[str] = []
+    while elapsed < budget:
+        routes = _read_page_routes(page)
+        if routes and sorted(routes) == sorted(previous):
+            return routes
+        previous = routes
+        page.wait_for_timeout(RENDER_POLL_MS)
+        elapsed += RENDER_POLL_MS
+    return previous
 
 
 def _unique(values: list[str]) -> list[str]:
@@ -433,100 +706,21 @@ def _unique(values: list[str]) -> list[str]:
     return list(dict.fromkeys(values))
 
 
-def _read_routes(context: BrowserContext, url: str, timeout_ms: int) -> list[str]:
+def _read_page_routes(page: Page) -> list[str]:
     """
-    Read the sportsbook routes the hub page links to.
-
-    Parameters
-    ----------
-    context : BrowserContext
-        Browser context the hub page is created in.
-    url : str
-        Betsson hub URL to read.
-    timeout_ms : int
-        Maximum wait in milliseconds for navigation and DOM operations.
-
-    Returns
-    -------
-    list[str]
-        Unique sports-prefix-relative routes in link order, empty when the hub
-        did not load.
-
-    Note
-    ----
-    The hub offers its popular football competitions in a league list that only
-    renders its links once the list is activated, so that one page is expanded
-    before its routes are read.
-    """
-    page = context.new_page()
-    page.set_default_timeout(timeout_ms)
-    try:
-        if not _goto(page, url, timeout_ms):
-            return []
-        page.wait_for_timeout(NAVIGATION_PAUSE_MS)
-        _await_rows(page, timeout_ms)
-        _select_prematch(page, timeout_ms)
-        _expand_league_groups(page, PRIMARY_SPORT_SLUG)
-        return _read_page_routes(page, url)
-    finally:
-        page.close()
-
-
-def _read_route_page(context: BrowserContext, route: str, timeout_ms: int) -> list[str]:
-    """
-    Read the route links one page of the walk exposes.
-
-    Parameters
-    ----------
-    context : BrowserContext
-        Browser context the page is created in.
-    route : str
-        Sports-prefix-relative route to read.
-    timeout_ms : int
-        Maximum wait in milliseconds for navigation and DOM operations.
-
-    Returns
-    -------
-    list[str]
-        Unique routes the page links to, empty when the page did not load.
-
-    Note
-    ----
-    A sport page renders its competitions as event groups, so the groups are
-    activated before the links are read. A route that never loads is reported as
-    empty, which keeps its own page out of the walk.
-    """
-    page = context.new_page()
-    page.set_default_timeout(timeout_ms)
-    try:
-        if not _goto(page, f"{BASE_URL}{SPORTS_PATH}/{route}", timeout_ms):
-            return []
-        page.wait_for_timeout(NAVIGATION_PAUSE_MS)
-        _await_rows(page, timeout_ms)
-        _select_prematch(page, timeout_ms)
-        _expand_league_groups(page, route.split("/")[0])
-        return _read_page_routes(page, f"{BASE_URL}{SPORTS_PATH}/{route}")
-    finally:
-        page.close()
-
-
-def _read_page_routes(page: Page, url: str) -> list[str]:
-    """
-    Read the sportsbook routes below the hub path that the page links to.
+    Read the sportsbook routes below the sports hub that the page links to.
 
     Parameters
     ----------
     page : Page
         Browser page holding the rendered links.
-    url : str
-        Betsson URL that defines the path a sportsbook route sits under.
 
     Returns
     -------
     list[str]
         Unique routes in link order, without the page's own path.
     """
-    hub_path = _site_path(url)
+    hub_path = SPORTS_PATH.strip("/")
     routes = (_sportsbook_route(link, hub_path) for link in page.evaluate(COLLECT_LINKS_SCRIPT))
     return [route for route in _unique(list(routes)) if route]
 
@@ -544,15 +738,9 @@ def _site_path(link: str) -> str:
     -------
     str
         Path without query, fragment, or surrounding slashes.
-
-    Note
-    ----
-    Only the first three segments are kept, because a deeper path names an event
-    rather than the competition page the capture walks.
     """
     path = link[len(BASE_URL) :] if link.startswith(BASE_URL) else link
-    segments = path.split("?")[0].split("#")[0].strip("/").split("/")
-    return "/".join(segments[:COMPETITION_ROUTE_DEPTH])
+    return path.split("?")[0].split("#")[0].strip("/")
 
 
 def _sportsbook_route(link: str, hub_path: str) -> str:
@@ -574,13 +762,15 @@ def _sportsbook_route(link: str, hub_path: str) -> str:
     Note
     ----
     The hub link itself and every section outside the sportsbook yield an empty
-    route, which the caller drops.
+    route. A deeper path names a single event rather than the competition page
+    the walk visits, so the extra segments are dropped.
     """
     path = _site_path(link)
     prefix = f"{hub_path.strip('/')}/" if hub_path else ""
     if not path.startswith(prefix):
         return ""
-    return path[len(prefix) :].rstrip("/")
+    segments = [segment for segment in path[len(prefix) :].split("/") if segment]
+    return "/".join(segments[:COMPETITION_ROUTE_DEPTH])
 
 
 def _sport_routes(routes: list[str]) -> list[str]:
@@ -740,9 +930,9 @@ def _select_prematch(page: Page, timeout_ms: int) -> str:
     Note
     ----
     The site serves two tab sets. The dedicated pre-match control always wins,
-    and the live-and-upcoming control is only activated to re-rank its table
-    when the other set is missing; switching it restores the upcoming rows that
-    a live-only default view hides.
+    and the live-and-upcoming control is only activated when that one is absent;
+    switching it re-ranks the table and restores the upcoming rows a live-only
+    default view hides.
     """
     for selector in (PREMATCH_TAB_SELECTOR, UPCOMING_TAB_SELECTOR):
         if _click_in_shadow(page, selector):
@@ -750,62 +940,6 @@ def _select_prematch(page: Page, timeout_ms: int) -> str:
             _await_rows(page, min(timeout_ms, VIEW_SETTLE_TIMEOUT_MS))
             return selector
     return ""
-
-
-def _expand_league_groups(page: Page, sport: str) -> int:
-    """
-    Activate the league groups a page lists for one sport.
-
-    Parameters
-    ----------
-    page : Page
-        Browser page holding the league list.
-    sport : str
-        Provider sport slug whose groups are activated.
-
-    Returns
-    -------
-    int
-        Number of league groups that were activated.
-
-    Note
-    ----
-    Betsson renders a sport's competitions as event groups whose event rows are
-    only created once the group is activated, and only the primary sport's
-    leagues carry links that make them worth a page of their own. Groups are
-    reported as activated once, so repeating the call cannot loop forever.
-    """
-    if sport != PRIMARY_SPORT_SLUG:
-        return 0
-    activated = 0
-    for group in _deep_elements(page, EXPANDABLE_GROUP_SELECTOR):
-        if group in _EXPANDED_GROUPS:
-            continue
-        _EXPANDED_GROUPS.add(group)
-        if _click_in_shadow(page, EXPANDABLE_GROUP_SELECTOR):
-            activated += 1
-    if activated:
-        page.wait_for_timeout(LEAGUE_PAUSE_MS)
-    return activated
-
-
-def _deep_elements(page: Page, selector: str) -> list:
-    """
-    List the elements one selector matches across a page's shadow roots.
-
-    Parameters
-    ----------
-    page : Page
-        Browser page to read.
-    selector : str
-        CSS selector to match.
-
-    Returns
-    -------
-    list
-        Matching element handles, empty when nothing matches.
-    """
-    return page.evaluate(DEEP_QUERY_SCRIPT, selector)
 
 
 def _click_in_shadow(page: Page, selector: str) -> bool:
@@ -832,7 +966,7 @@ def _click_in_shadow(page: Page, selector: str) -> bool:
     """
     try:
         return bool(page.evaluate(CLICK_SHADOW_SCRIPT, selector))
-    except PlaywrightTimeoutError:
+    except PlaywrightError:
         return False
 
 
@@ -887,16 +1021,47 @@ def _goto(page: Page, url: str, timeout_ms: int) -> bool:
     Note
     ----
     A failed navigation is reported instead of raised, because a capture keeps
-    the pages it did reach.
+    the pages it did reach. The navigation is attempted twice: the site's name
+    service answers slowly at times, and trusting a single attempt loses whole
+    routes to one transient resolution failure.
     """
-    try:
-        response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-    except PlaywrightTimeoutError:
-        return False
-    if response is not None and response.status >= 400:
+    response = _load(page, url, timeout_ms)
+    if response is None:
+        response = _load(page, url, timeout_ms)
+    if response is None or response.status >= 400:
         return False
     _accept_consent(page)
     return True
+
+
+def _load(page: Page, url: str, timeout_ms: int) -> Response | None:
+    """
+    Open a URL once and report the response.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page to navigate.
+    url : str
+        Absolute URL to open.
+    timeout_ms : int
+        Maximum wait in milliseconds for the navigation.
+
+    Returns
+    -------
+    Response or None
+        Navigation response, or None when the navigation did not complete.
+
+    Note
+    ----
+    A network failure, such as a name that cannot be resolved, is reported as a
+    missing response instead of being raised, so one unreachable route cannot
+    end a whole walk.
+    """
+    try:
+        return page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+    except PlaywrightError:
+        return None
 
 
 def _accept_consent(page: Page) -> None:
@@ -961,18 +1126,6 @@ def _wrap_groups(parts: list[str]) -> str:
     )
 
 
-# What: League groups a page has already had activated during one capture.
-# Business rule: A group is activated once per capture, which stops a repeated
-# expansion pass from clicking the same header forever.
-# Format: Set of element handles held for the lifetime of the capture process.
-_EXPANDED_GROUPS: set = set()
-
-# What: CSS selector for one league group a page can render.
-# Business rule: Betsson renders a sport's competitions as expandable groups,
-# and a collapsed group holds no event rows.
-# Format: CSS type-attribute selector.
-EXPANDABLE_GROUP_SELECTOR = 'obg-uiuplift-accordion-item[test-id="group"][collapsed]'
-
 # What: JavaScript function that returns the matching elements of one selector.
 # Business rule: Betsson keeps the coupon inside shadow roots, so counting,
 # clicking, and listing matches all need a walk that reaches them.
@@ -997,6 +1150,14 @@ DEEP_QUERY_SCRIPT = """
 # Format: JavaScript arrow function returning the number of event rows.
 COUNT_ROWS_SCRIPT = f"""
 () => ({DEEP_QUERY_SCRIPT.strip()})('{EVENT_SELECTOR}').length
+"""
+
+# What: JavaScript function that counts rendered pre-match event rows.
+# Business rule: A page answering a pre-match request with in-play rows only
+# cannot yield a quote, so the capture must be able to tell the two apart.
+# Format: JavaScript arrow function returning the number of pre-match rows.
+COUNT_PREMATCH_ROWS_SCRIPT = f"""
+() => ({DEEP_QUERY_SCRIPT.strip()})('{EVENT_SELECTOR}:not(.{IN_PLAY_CLASS})').length
 """
 
 # What: JavaScript function that activates the first element matching a selector.
@@ -1077,3 +1238,4 @@ MARK_ROWS_SCRIPT = """
     });
 }
 """
+

@@ -1,4 +1,4 @@
-﻿"""Command-line argument helpers for the Betfair provider."""
+"""Command-line argument helpers for the Betfair provider."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-""Parse a previously saved TonyBet JSON capture without a browser."""
+"""Parse a previously saved TonyBet JSON capture without a browser."""
 
 from __future__ import annotations
 

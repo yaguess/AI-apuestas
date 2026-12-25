@@ -146,7 +146,7 @@ def scrape_leovegas(
     url: str = DEFAULT_URL,
 ) -> tuple[Path, str]:
     """
-    Capture public LeoVegas sport coupons and save the raw payload.
+    Capture public LeoVegas pre-match coupons and save the raw payload.
 
     Parameters
     ----------
@@ -167,7 +167,7 @@ def scrape_leovegas(
     Raises
     ------
     LeovegasScrapeError
-        If the coupon cannot be opened or no sport yields a usable payload.
+        If the coupon cannot be opened or no listing yields a usable payload.
 
     Note
     ----
@@ -369,9 +369,9 @@ def _decode_payload(body: Any) -> Any:
         return None
 
 
-def _declared_sport_keys(declaration: Any) -> list[str]:
+def _declared_chains(declaration: Any) -> list[str]:
     """
-    Read the sport keys a captured declaration lists.
+    Read the coupon path of every listing a captured declaration describes.
 
     Parameters
     ----------
@@ -381,59 +381,91 @@ def _declared_sport_keys(declaration: Any) -> list[str]:
     Returns
     -------
     list[str]
-        Sport keys in declaration order, without repeats or empty entries.
+        Coupon paths in declaration order, without repeats.
     """
-    group = declaration.get("group") if isinstance(declaration, dict) else None
-    nodes = group.get("groups") if isinstance(group, dict) else None
+    root = declaration.get(DECLARATION_ROOT_KEY) if isinstance(declaration, dict) else None
+    nodes = root.get(CHILDREN_KEY) if isinstance(root, dict) else None
     if not isinstance(nodes, list):
         return []
-    keys: list[str] = []
-    for node in nodes:
-        key = node.get(SPORT_KEY_FIELD) if isinstance(node, dict) else None
-        if isinstance(key, str) and key and key not in keys:
-            keys.append(key)
-    return keys
+    declared = [chain for node in nodes for chain in _node_chains(node, [])]
+    return list(dict.fromkeys(declared))
 
 
-def _sport_coupons(context: BrowserContext, keys: list[str]) -> dict[str, Any]:
+def _node_chains(node: Any, prefix: list[str]) -> Iterator[str]:
     """
-    Collect the coupon document of every declared sport.
+    Yield the coupon path of one declaration node and of its descendants.
+
+    Parameters
+    ----------
+    node : Any
+        One declaration node, such as a sport or a competition.
+    prefix : list[str]
+        Coupon levels of the parent nodes, from the sport down.
+
+    Returns
+    -------
+    Iterator[str]
+        Coupon paths, joined with the chain separator, of the node and of every
+        descendant that declares events.
+
+    Note
+    ----
+    A sport always yields its own coupon, because the coupon of a sport and the
+    coupons of its competitions do not describe the same events. A deeper node
+    yields one only when it declares events and still fits the levels a coupon
+    path is addressed by.
+    """
+    if not isinstance(node, dict):
+        return
+    key = node.get(SPORT_KEY_FIELD)
+    chain = prefix + [key] if isinstance(key, str) and key else prefix
+    if chain and (not prefix or node.get(EVENT_COUNT_FIELD)):
+        yield CHAIN_SEPARATOR.join(chain)
+    if len(chain) >= MAX_CHAIN_LENGTH:
+        return
+    for child in node.get(CHILDREN_KEY) or []:
+        yield from _node_chains(child, chain)
+
+
+def _coupon_documents(context: BrowserContext, chains: list[str]) -> dict[str, Any]:
+    """
+    Collect the coupon document of every declared listing.
 
     Parameters
     ----------
     context : BrowserContext
         Browser context the requests are made in.
-    keys : list[str]
-        Sport keys to visit, in declaration order.
+    chains : list[str]
+        Coupon paths to visit, in declaration order.
 
     Returns
     -------
     dict[str, Any]
-        Captured coupon document by sport key.
+        Captured coupon document by coupon path.
 
     Note
     ----
-    A coupon can be unavailable, time out, or offer no event; such a sport is
-    skipped so the remaining sports are still captured.
+    A coupon can be unavailable, time out, or offer no event; such a coupon is
+    skipped so the remaining listings are still captured.
     """
-    sports: dict[str, Any] = {}
-    for key in keys:
-        document = _coupon_document(context, key)
+    coupons: dict[str, Any] = {}
+    for chain in chains:
+        document = _coupon_document(context, chain)
         if document is not None:
-            sports[key] = document
-    return sports
+            coupons[chain] = document
+    return coupons
 
 
-def _coupon_document(context: BrowserContext, sport_key: str) -> dict[str, Any] | None:
+def _coupon_document(context: BrowserContext, chain: str) -> dict[str, Any] | None:
     """
-    Capture the coupon document of one declared sport.
+    Capture the coupon document of one declared listing.
 
     Parameters
     ----------
     context : BrowserContext
         Browser context the request is made in.
-    sport_key : str
-        Sport key the coupon is addressed by.
+    chain : str
+        Coupon path the listing is addressed by.
 
     Returns
     -------
@@ -441,9 +473,8 @@ def _coupon_document(context: BrowserContext, sport_key: str) -> dict[str, Any] 
         The captured coupon document, or None when the request fails, answers
         with an error, or holds no event.
     """
-    url = f"{OFFERING_API}{COUPON_PATH_TEMPLATE.format(sport=sport_key)}?{COUPON_QUERY}"
     try:
-        response = context.request.get(url)
+        response = context.request.get(_coupon_url(chain))
     except PlaywrightError:
         return None
     if response.status != 200:
@@ -452,3 +483,24 @@ def _coupon_document(context: BrowserContext, sport_key: str) -> dict[str, Any] 
     if not isinstance(document, dict) or not document.get("events"):
         return None
     return document
+
+
+def _coupon_url(chain: str) -> str:
+    """
+    Build the coupon URL of one declared listing path.
+
+    Parameters
+    ----------
+    chain : str
+        Coupon path the listing is addressed by.
+
+    Returns
+    -------
+    str
+        Absolute coupon URL the app itself uses for that listing.
+    """
+    levels = chain.split(CHAIN_SEPARATOR)
+    padded = levels + [ALL_SEGMENT] * (MAX_CHAIN_LENGTH - len(levels))
+    path = CHAIN_SEPARATOR.join(padded + [ALL_SEGMENT])
+    return f"{OFFERING_API}{COUPON_PATH_TEMPLATE.format(path=path)}?{COUPON_QUERY}"
+

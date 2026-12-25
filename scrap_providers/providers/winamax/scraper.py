@@ -56,7 +56,7 @@ SPORT_NAV_SELECTOR = f'a[href^="{SPORT_PATH_PREFIX}/"]'
 
 # What: Navigation route ids that are not sports.
 # Business rule: The navigation also advertises promotional hubs (Supercuotas,
-# Especiales, Política) whose cards repeat matches already filed under their own
+# Especiales, PolÃ­tica) whose cards repeat matches already filed under their own
 # sport, so capturing them would file a quote under a hub id instead of a sport.
 # Format: Set of numeric route id strings.
 EXCLUDED_SPORT_IDS = {"100000", "18", "99990"}
@@ -277,15 +277,34 @@ def _discover_sport_ids(context: BrowserContext, timeout_ms: int) -> list[str]:
     try:
         if not _goto(page, DEFAULT_URL, timeout_ms):
             raise WinamaxScrapeError(f"Winamax sportsbook hub page did not load: {DEFAULT_URL}")
-        _accept_consent(page)
-        _await_sport_navigation(page, timeout_ms)
-        ids = page.locator(SPORT_NAV_SELECTOR).evaluate_all(SPORT_IDS_SCRIPT)
+        ids = _read_sport_navigation(page, timeout_ms)
     finally:
         page.close()
     discovered = [sport for sport in ids if sport not in EXCLUDED_SPORT_IDS]
     if not discovered:
         raise WinamaxScrapeError("No sport navigation was rendered on the sportsbook hub")
     return discovered
+
+
+def _read_sport_navigation(page: Page, timeout_ms: int) -> list[str]:
+    """
+    Read the sport route ids the open page advertises.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the navigation.
+    timeout_ms : int
+        Maximum wait in milliseconds for the navigation to appear.
+
+    Returns
+    -------
+    list[str]
+        Numeric route ids advertised by the navigation, in page order.
+    """
+    _accept_consent(page)
+    _await_sport_navigation(page, timeout_ms)
+    return list(page.locator(SPORT_NAV_SELECTOR).evaluate_all(SPORT_IDS_SCRIPT))
 
 
 def _await_sport_navigation(page: Page, timeout_ms: int) -> None:
@@ -635,3 +654,4 @@ SPORT_IDS_SCRIPT = r"""
     .replace('/apuestas-deportivas/sports/', ''))
     .filter(value => /^\d+$/.test(value)))]
 """
+

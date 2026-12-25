@@ -184,15 +184,33 @@ SPORT_BY_ROUTE = {
     "tenis-de-mesa": "table_tennis",
     "balonmano": "handball",
     "voleibol": "volleyball",
-    "hockey-hielo": "ice_hockey",
+    "hockey-sobre-hielo": "ice_hockey",
     "beisbol": "baseball",
     "futbol-americano": "american_football",
-    "rugby": "rugby_union",
+    "rugby-union": "rugby_union",
+    "rugby-league": "rugby_league",
+    "deportes-de-combate": "combat_sports",
     "dardos": "darts",
     "boxeo": "boxing",
     "golf": "golf",
     "ciclismo": "cycling",
+    "snooker": "snooker",
+    "bandy": "bandy",
+    "floorball": "floorball",
+    "waterpolo": "water_polo",
+    "ajedrez": "chess",
+    "biatlon": "biathlon",
+    "salto-de-esqui": "ski_jumping",
+    "esqui-alpino": "alpine_skiing",
+    "esqui-de-fondo": "cross_country_skiing",
+    "nascar": "nascar",
+    "formula-1": "formula_1",
+    "politica": "politics",
     "esports": "esports",
+    "esoccer": "esports",
+    "cs2": "esports",
+    "dota-2": "esports",
+    "league-of-legends": "esports",
 }
 
 # What: Result market each set of market column labels identifies.
@@ -322,7 +340,7 @@ def resolve_sport(route: str) -> str:
     Parameters
     ----------
     route : str
-        Route segment such as ``fútbol-4``, or a bare sport name.
+        Route segment such as ``fÃºtbol-4``, or a bare sport name.
 
     Returns
     -------
@@ -1154,4 +1172,6 @@ def parse_and_store(
     except BwinParseError as exc:
         suffix = f" {error_hint}" if error_hint else ""
         raise BwinError(f"{exc}{suffix}") from exc
-    quotes_path = append_quotes(data_dir, qu
+    quotes_path = append_quotes(data_dir, quotes, captured_at, output_format)
+    return quotes, quotes_path
+

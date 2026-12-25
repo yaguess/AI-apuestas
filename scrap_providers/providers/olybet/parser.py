@@ -13,9 +13,12 @@ carries every market the provider prices for one event:
 The result market is recognised through the provider's own declaration rather
 than by its position: the selection order type must be ``1x2`` or ``moneyline``
 and the question must be the plain full-match winner question. The provider also
-publishes winner markets for a single half, for overtime, for a super series,
-for a handicap line, and for "draw no bet", and those carry distinct labels so
-they never qualify. A market is only used when every selection is priced.
+publishes winner markets for a single half, for a super series, for a handicap
+line, and for "draw no bet", and those carry distinct labels so they never
+qualify. Sports that can only settle a winner after overtime, such as basketball
+and American football, publish their match winner with the overtime wording, and
+that wording is the match result for those sports. A market is only used when
+every selection is priced.
 """
 
 from __future__ import annotations
@@ -56,12 +59,15 @@ RESULT_MARKET_TYPES = frozenset({"1x2", "moneyline"})
 
 # What: Provider question labels naming the full-match result.
 # Business rule: The provider prices several winner markets per event (half,
-# overtime, super series, handicap, draw no bet), so only the plain questions
-# qualify: the match winner, the fight result, and cricket's three-way winner.
+# overtime, series, handicap, draw no bet), so only the plain match-winner
+# questions qualify: the regulation winner, the winner a sport can only settle
+# after overtime, the fight result, and cricket's three-way winner. A super
+# series, a half, or a line states a different settlement and never qualifies.
 # Format: Frozenset of exact Spanish question labels.
 RESULT_MARKET_LABELS = frozenset(
     {
-        "¿Quién ganará el partido?",
+        "Â¿QuiÃ©n ganarÃ¡ el partido?",
+        "Â¿QuiÃ©n ganarÃ¡ el partido? (PrÃ³rroga incluida)",
         "Resultado del combate",
         "Ganador del partido (3 opciones)",
     }
@@ -114,7 +120,7 @@ SPORT_BY_ID = {
 # Business rule: The kickoff label is presented to Spanish-speaking users, and
 # ``weekday`` numbers Monday as zero.
 # Format: Tuple of three-letter abbreviations.
-WEEKDAY_LABELS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
+WEEKDAY_LABELS = ("lun", "mar", "miÃ©", "jue", "vie", "sÃ¡b", "dom")
 
 # What: Spanish month abbreviations indexed by ``datetime.month - 1``.
 # Business rule: The kickoff label is presented to Spanish-speaking users.
@@ -343,8 +349,8 @@ def _collect_quotes(
 
     Note
     ----
-    The same event is published by its sport page and by its competition page,
-    so duplicates are expected here and removed after collection.
+    A coupon publishes one event in several sections, so the same document is
+    collected twice and the duplicate quotes are removed after collection.
     """
     quotes: list[Quote] = []
     for page in pages.values():
@@ -1057,3 +1063,4 @@ def parse_and_store(
         raise OlybetError(f"{exc}{suffix}") from exc
     quotes_path = append_quotes(data_dir, quotes, captured_at, output_format)
     return quotes, quotes_path
+

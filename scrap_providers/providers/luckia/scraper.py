@@ -167,6 +167,22 @@ class LuckiaScrapeError(LuckiaError):
     """A live capture failed or returned no trustworthy HTML."""
 
 
+class CompetitionRoute(NamedTuple):
+    """
+    One competition route the sportsbook app publishes.
+
+    Parameters
+    ----------
+    uri : str
+        Absolute sportsbook route of the competition.
+    label : str
+        Competition name as the app's own navigation renders it.
+    """
+
+    uri: str
+    label: str
+
+
 class CouponRead(NamedTuple):
     """
     One coupon as the sportsbook app rendered it.
@@ -177,13 +193,14 @@ class CouponRead(NamedTuple):
         Marked event-row documents, in render order.
     catalogue : dict[str, str]
         Market label per bet-type identifier, from the coupon's own selector.
-    routes : dict[str, list[str]]
-        Competition routes per sport, from the coupon's own navigation.
+    routes : dict[str, list[CompetitionRoute]]
+        Competition routes per provider sport slug, from the coupon's own
+        navigation, each with the label that navigation gives it.
     """
 
     rows: list[str]
     catalogue: dict[str, str]
-    routes: dict[str, list[str]]
+    routes: dict[str, list[CompetitionRoute]]
 
 
 def scrape_luckia(
@@ -291,17 +308,66 @@ def _capture_walk(context: BrowserContext, url: str, timeout_ms: int) -> str:
     page = context.new_page()
     page.set_default_timeout(timeout_ms)
     try:
-        if not _goto(page, url, timeout_ms):
-            raise LuckiaScrapeError(f"Luckia landing page did not load: {url}")
-        sport_pages = _sport_pages(page)
-        if not sport_pages:
-            raise LuckiaScrapeError(f"No sport page was discovered on {url}")
+        sport_pages = _opened_sport_pages(page, url, timeout_ms)
         walk = CouponWalk(page, timeout_ms)
         for slug, sport_url in sport_pages:
             walk.capture_sport(slug, sport_url)
         walk.capture_remaining_sports({resolve_sport(slug) for slug, _ in sport_pages})
     finally:
         page.close()
+    return _captured_document(walk)
+
+
+def _opened_sport_pages(page: Page, url: str, timeout_ms: int) -> list[tuple[str, str]]:
+    """
+    Open the landing page and read the sport pages it links to.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page to navigate and read.
+    url : str
+        Luckia landing page the sport pages are discovered from.
+    timeout_ms : int
+        Maximum wait in milliseconds for the navigation.
+
+    Returns
+    -------
+    list[tuple[str, str]]
+        Pairs of provider sport slug and absolute page URL, in page order.
+
+    Raises
+    ------
+    LuckiaScrapeError
+        If the landing page cannot be opened or links no sport page.
+    """
+    if not _goto(page, url, timeout_ms):
+        raise LuckiaScrapeError(f"Luckia landing page did not load: {url}")
+    sport_pages = _sport_pages(page)
+    if not sport_pages:
+        raise LuckiaScrapeError(f"No sport page was discovered on {url}")
+    return sport_pages
+
+
+def _captured_document(walk: CouponWalk) -> str:
+    """
+    Combine the coupons one walk captured into a single capture document.
+
+    Parameters
+    ----------
+    walk : CouponWalk
+        Walk whose coupons are written out.
+
+    Returns
+    -------
+    str
+        HTML document holding every captured event row.
+
+    Raises
+    ------
+    LuckiaScrapeError
+        If the walk captured no coupon at all.
+    """
     if not walk.parts:
         raise LuckiaScrapeError(
             "No sport coupon rendered a market with a provider identity. Every "
@@ -334,7 +400,7 @@ class CouponWalk:
         self._timeout_ms = timeout_ms
         self._parts: list[str] = []
         self._catalogue: dict[str, str] = {}
-        self._routes: dict[str, list[str]] = {}
+        self._routes: dict[str, list[CompetitionRoute]] = {}
 
     @property
     def parts(self) -> list[str]:
@@ -379,7 +445,7 @@ class CouponWalk:
         """
         if not _goto(self._page, sport_url, self._timeout_ms):
             return
-        self._capture_current(slug, "")
+        self._capture_current(slug, "", "")
         self.capture_competitions(resolve_sport(slug))
         self._page.wait_for_timeout(PAGE_PAUSE_MS)
 
@@ -393,7 +459,7 @@ class CouponWalk:
             Normalized sport identifier whose competitions are walked.
         """
         for route in self._routes.get(sport, [])[:MAX_COMPETITIONS_PER_SPORT]:
-            self._capture_current(sport, route)
+            self._capture_current(sport, route.uri, route.label)
 
     def capture_remaining_sports(self, walked: set[str]) -> None:
         """
@@ -416,7 +482,7 @@ class CouponWalk:
             self.capture_competitions(sport)
         self._page.wait_for_timeout(PAGE_PAUSE_MS)
 
-    def _capture_current(self, slug: str, route: str) -> bool:
+    def _capture_current(self, slug: str, route: str, competition: str) -> bool:
         """
         Capture the coupon one route names, backing off when it is refused.
 
@@ -426,6 +492,8 @@ class CouponWalk:
             Provider sport page slug the coupon is attributed to.
         route : str
             Competition route to point the frame at; empty for a sport hub.
+        competition : str
+            Competition label to record for rows that name none themselves.
 
         Returns
         -------
@@ -434,7 +502,13 @@ class CouponWalk:
         """
         for attempt in range(MAX_ATTEMPTS):
             _point_frame(self._page, route)
-            read = _read_coupon(self._page, slug, route, self._timeout_ms)
+            read = _read_coupon(
+                self._page,
+                slug,
+                route,
+                competition,
+                min(self._timeout_ms, COUPON_RENDER_BUDGET_MS),
+            )
             if read is not None:
                 self._absorb(read)
                 self._parts.extend(read.rows)
@@ -461,7 +535,13 @@ class CouponWalk:
             known.extend(route for route in routes if route not in known)
 
 
-def _read_coupon(page: Page, slug: str, route: str, timeout_ms: int) -> CouponRead | None:
+def _read_coupon(
+    page: Page,
+    slug: str,
+    route: str,
+    competition: str,
+    timeout_ms: int,
+) -> CouponRead | None:
     """
     Wait for the sportsbook frame to render one coupon and mark its rows.
 
@@ -473,6 +553,8 @@ def _read_coupon(page: Page, slug: str, route: str, timeout_ms: int) -> CouponRe
         Provider sport page slug the coupon is attributed to.
     route : str
         Competition route the frame was pointed at; empty for a sport hub.
+    competition : str
+        Competition label to record for rows that name none themselves.
     timeout_ms : int
         Maximum wait in milliseconds for the frame to render.
 
@@ -492,7 +574,7 @@ def _read_coupon(page: Page, slug: str, route: str, timeout_ms: int) -> CouponRe
         frame = _rendered_frame(page, route)
         if frame is not None:
             page.wait_for_timeout(COUPON_SETTLE_MS)
-            return _mark_coupon(frame, slug, route)
+            return _mark_coupon(frame, slug, route, competition)
         page.wait_for_timeout(COUPON_POLL_MS)
         elapsed += COUPON_POLL_MS
     return None
@@ -526,7 +608,7 @@ def _rendered_frame(page: Page, route: str) -> Frame | None:
     return None
 
 
-def _mark_coupon(frame: Frame, slug: str, route: str) -> CouponRead | None:
+def _mark_coupon(frame: Frame, slug: str, route: str, competition: str) -> CouponRead | None:
     """
     Mark every market row of the coupon one frame currently renders.
 
@@ -538,6 +620,8 @@ def _mark_coupon(frame: Frame, slug: str, route: str) -> CouponRead | None:
         Provider sport page slug the coupon is attributed to.
     route : str
         Competition route the frame was pointed at; empty for a sport hub.
+    competition : str
+        Competition label to record for rows that name none themselves.
 
     Returns
     -------
@@ -548,6 +632,7 @@ def _mark_coupon(frame: Frame, slug: str, route: str) -> CouponRead | None:
     meta = {
         "sport": slug,
         "source": f"{BASE_URL}{route}" if route else frame.url,
+        "competition": competition,
         "group": GROUP_ATTRIBUTE,
         "sportAttribute": SPORT_ATTRIBUTE,
         "sourceAttribute": SOURCE_ATTRIBUTE,
@@ -557,11 +642,13 @@ def _mark_coupon(frame: Frame, slug: str, route: str) -> CouponRead | None:
         payload = frame.evaluate(MARK_COUPON_SCRIPT, meta)
     except PlaywrightError:
         return None
-    routes = payload.get("routes") or {}
     return CouponRead(
         rows=list(payload.get("rows") or []),
         catalogue=dict(payload.get("catalogue") or {}),
-        routes={key: list(value) for key, value in routes.items()},
+        routes={
+            slug: [CompetitionRoute(uri=item[0], label=item[1]) for item in routes]
+            for slug, routes in (payload.get("routes") or {}).items()
+        },
     )
 
 
@@ -758,18 +845,17 @@ MARK_COUPON_SCRIPT = """
         );
         if (!found) return;
         const slug = found[1];
-        const known = routes[slug] || (routes[slug] = []);
         const route = href.replace('&amp;', '&');
-        if (!known.includes(route)) known.push(route);
+        const label = (link.textContent || '').trim().replace(/\\s+/g, ' ');
+        const known = routes[slug] || (routes[slug] = []);
+        if (!known.some(item => item[0] === route)) known.push([route, label]);
     });
     const rows = [];
     document.querySelectorAll('.lp-event.event-layout').forEach(row => {
         if (!row.querySelector('[data-bettypeid]')) return;
         const family = row.closest('.lp-event-family');
         const name = family ? family.querySelector('.lp-event-family__name strong') : null;
-        const summary = row.querySelector('.lp-event__summary span');
-        const competition = name ? name.textContent.trim()
-            : (summary ? summary.textContent.split('|')[0].trim() : '');
+        const competition = name ? name.textContent.trim() : meta.competition;
         const wrapper = document.createElement('div');
         wrapper.setAttribute(meta.group, '');
         wrapper.setAttribute(meta.sportAttribute, meta.sport);
@@ -788,3 +874,4 @@ MARK_COUPON_SCRIPT = """
     return {rows, catalogue, routes};
 }
 """
+

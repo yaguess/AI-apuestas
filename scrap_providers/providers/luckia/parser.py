@@ -17,15 +17,15 @@ Provider market label                             Declared pick roles    Market
 ================================================  =====================  =============
 ``1X2``                                           ``1`` / ``X`` / ``2``  ``1X2``
 ``Ganador``                                       ``1`` / ``2``          ``moneyline``
-``Ganador del partido (incl. prórroga)``           ``1`` / ``2``          ``moneyline``
-``Ganador (incl. prórroga y penaltis)``            ``1`` / ``2``          ``moneyline``
+``Ganador del partido (incl. prÃ³rroga)``           ``1`` / ``2``          ``moneyline``
+``Ganador (incl. prÃ³rroga y penaltis)``            ``1`` / ``2``          ``moneyline``
 ================================================  =====================  =============
 
 The label comes from the coupon's own market selector, and it is what makes a
 market's identity unambiguous: the operator reuses one bet-type identifier under
 different labels, and it publishes markets whose runners look exactly like a
 result while paying differently. ``1X2 - 2UP (Pago anticipado)``,
-``1X2 - 1UP (Pago anticipado)``, ``1X2 - Hándicap``, ``1X2 de los primeros 10
+``1X2 - 1UP (Pago anticipado)``, ``1X2 - HÃ¡ndicap``, ``1X2 de los primeros 10
 minutos del partido``, ``Doble oportunidad``, and ``Ganador sin empate`` all
 render participant/draw/participant or participant/participant runners, so each
 of them is rejected here by its own label instead of by its shape.
@@ -146,8 +146,8 @@ PRICE_SELECTOR = ".lp-event__pick-content"
 RESULT_MARKETS = {
     "1x2": (MARKET_1X2, SELECTIONS_1X2),
     "ganador": (MARKET_MONEYLINE, SELECTIONS_2WAY),
-    "ganador del partido (incl. prórroga)": (MARKET_MONEYLINE, SELECTIONS_2WAY),
-    "ganador (incl. prórroga y penaltis)": (MARKET_MONEYLINE, SELECTIONS_2WAY),
+    "ganador del partido (incl. prÃ³rroga)": (MARKET_MONEYLINE, SELECTIONS_2WAY),
+    "ganador (incl. prÃ³rroga y penaltis)": (MARKET_MONEYLINE, SELECTIONS_2WAY),
 }
 
 # What: Precedence of the modelled markets within one row.
@@ -168,7 +168,7 @@ KICKOFF_TEXT_PATTERN = re.compile(
 # What: Pattern of a provider value that cannot be used as a price.
 # Business rule: A runner the coupon is not offering must not become a quote.
 # Format: Regular expression matched against the trimmed price text.
-UNAVAILABLE_PRICE_PATTERN = __import__("re").compile(r"^[-\u2013\u2014]+$")
+UNAVAILABLE_PRICE_PATTERN = re.compile(r"^[-\u2013\u2014]+$")
 
 # What: Character the provider uses between the integer and fraction of an odd.
 # Business rule: Spanish locale odds are printed as ``1,75`` and must be read as
@@ -181,10 +181,11 @@ PRICE_DECIMAL_SEPARATOR = ","
 # Format: Single character.
 PRICE_DECIMAL_POINT = "."
 
-# What: Luckia sport page slug to normalized sport identifier.
+# What: Luckia sport slug to normalized sport identifier.
 # Business rule: The provider names its sports in the site's own routes, so
 # mapping those slugs keeps a Luckia quote attributable the same way another
-# provider's is.
+# provider's is. The sportsbook spells two sports differently from the marketing
+# site, so both spellings are mapped.
 # Format: Dict of lowercase provider slug to lowercase sport identifier.
 SPORT_BY_SLUG = {
     "futbol": "football",
@@ -192,13 +193,17 @@ SPORT_BY_SLUG = {
     "baloncesto": "basketball",
     "tenis": "tennis",
     "tenis-mesa": "table_tennis",
+    "tenis-de-mesa": "table_tennis",
     "balonmano": "handball",
     "voleibol": "volleyball",
     "beisbol": "baseball",
     "hockey-hielo": "ice_hockey",
     "futbol-americano": "american_football",
+    "futbol-australiano": "australian_football",
     "boxeo": "boxing",
     "mma": "mma",
+    "mixed-martial-arts-mma": "mma",
+    "dardos": "darts",
     "rugby": "rugby_union",
     "ciclismo": "cycling",
     "formula-1": "motorsport",
@@ -515,12 +520,39 @@ def _result_market(
     tuple[str, tuple[tuple[str, str], ...], list[Decimal]] or None
         Market identifier, its selections, and one price per selection, or None
         when the row declares no result market.
+    """
+    candidates = _priced_results(row, catalogue)
+    if not candidates:
+        return None
+    _, market_name, selections, prices = min(candidates, key=lambda item: item[0])
+    return market_name, selections, prices
+
+
+def _priced_results(
+    row: Tag,
+    catalogue: dict[str, str],
+) -> list[tuple[int, str, tuple[tuple[str, str], ...], list[Decimal]]] | None:
+    """
+    Collect every priced whole-match result one event row declares.
+
+    Parameters
+    ----------
+    row : bs4.element.Tag
+        Captured event row to read.
+    catalogue : dict[str, str]
+        Market label per bet-type identifier.
+
+    Returns
+    -------
+    list[tuple[int, str, tuple[tuple[str, str], ...], list[Decimal]]] or None
+        Preference rank, market, selections, and prices per declared result, or
+        None when a declared result does not match its own declaration.
 
     Note
     ----
-    A declared result whose runners or prices do not match its own declaration
-    ends the row, so a coupon caught mid-update is skipped instead of being
-    served from a promo variant that renders the same runners.
+    A declared result whose runners or prices do not match it ends the row, so a
+    coupon caught mid-update is skipped instead of being served from another
+    market that renders the same runners.
     """
     candidates: list[tuple[int, str, tuple[tuple[str, str], ...], list[Decimal]]] = []
     for group in row.select(MARKET_GROUP_SELECTOR):
@@ -528,17 +560,35 @@ def _result_market(
         if shape is None:
             continue
         market_name, selections = shape
-        roles = _pick_roles(group)
-        prices = _selection_prices(group)
-        if tuple(roles) != tuple(label for _, label in selections):
-            return None
-        if len(prices) != len(selections):
+        prices = _complete_prices(group, selections)
+        if prices is None:
             return None
         candidates.append((MARKET_PREFERENCE[market_name], market_name, selections, prices))
-    if not candidates:
+    return candidates
+
+
+def _complete_prices(group: Tag, selections: tuple[tuple[str, str], ...]) -> list[Decimal] | None:
+    """
+    Read a market group's prices when its runners match its own declaration.
+
+    Parameters
+    ----------
+    group : bs4.element.Tag
+        Market group to read.
+    selections : tuple[tuple[str, str], ...]
+        Selection identifiers with the runner role the provider declares.
+
+    Returns
+    -------
+    list[Decimal] or None
+        One price per declared selection, or None when the group's runners are
+        not exactly the declared ones in the declared order, or when one of them
+        is not priced.
+    """
+    if tuple(_pick_roles(group)) != tuple(label for _, label in selections):
         return None
-    _, market_name, selections, prices = min(candidates, key=lambda item: item[0])
-    return market_name, selections, prices
+    prices = _selection_prices(group)
+    return prices if len(prices) == len(selections) else None
 
 
 def _pick_roles(group: Tag) -> list[str]:
@@ -847,3 +897,4 @@ def _deduplicate(quotes: list[Quote]) -> list[Quote]:
         seen.add(key)
         unique.append(quote)
     return unique
+

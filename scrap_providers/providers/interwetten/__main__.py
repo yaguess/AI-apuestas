@@ -1,4 +1,4 @@
-""CLI: python -m scrap_providers.interwetten [options]."""
+"""CLI: python -m scrap_providers.interwetten [options]."""
 
 from __future__ import annotations
 

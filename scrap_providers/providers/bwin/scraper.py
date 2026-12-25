@@ -1,10 +1,25 @@
 """Read-only Playwright capture of Bwin's public sportsbook pages.
 
-Bwin renders its coupon with an Angular grid that creates one competition group
-after another while the coupon is scrolled, so this capture walks the coupon to
-its end, reads the event rows each step renders, and stops at the raw HTML
-checkpoint. Parsing and storage are a later step that reads the file this module
-returns.
+Bwin renders a coupon with an Angular grid and reuses the same page for every
+listing of a sport: which events are shown is decided by the route that was
+opened and by the widgets on it, not by a separate document per view.
+
+============================  =============================================
+Navigation                    What it selects
+============================  =============================================
+``/es/sports/todas``          Directory naming every public sport route
+``/es/sports/<sport>``        The sport's own coupon
+calendar day tabs             One day of that coupon (Hoy, Manana, ...)
+``/es/sports/<sport>/apuestas/competiciones``
+                              Directory naming every entry of the sport
+``/es/sports/<sport>/apuestas/<entry>``
+                              A country or tournament coupon of that sport
+============================  =============================================
+
+Every route is discovered from the rendered page and every entry is walked, so
+the capture covers the public pre-match coupon instead of the view the browser
+happened to open. Rows are read one scroll step at a time and merged by event
+link, because the grid rebuilds its rows while a coupon scrolls.
 """
 
 from __future__ import annotations
@@ -12,9 +27,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
-from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import BrowserContext, Error as PlaywrightError, Page
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
@@ -24,39 +40,74 @@ from .parser import (
     GROUP_ATTRIBUTE,
     MARKETS_ATTRIBUTE,
     MARKET_TITLE_SEPARATOR,
+    PARTICIPANT_SELECTOR,
     SOURCE_ATTRIBUTE,
     SPORT_ATTRIBUTE,
 )
 from .storage import save_raw_html
 
 # What: Bwin public site origin.
-# Use case: Sport routes recorded by the capture are resolved against it.
+# Use case: Discovered routes are resolved against it.
 # Format: Absolute HTTPS origin without a trailing slash.
 BASE_URL = "https://www.bwin.es"
 
 # What: Path segment that introduces the public sport routes of a Bwin URL.
-# Use case: The sport a captured page shows is read from the segment after this
-# one, so the recorded sport follows a route that redirected.
+# Use case: The sport of a captured page is read from the segment after it.
 # Format: Single lowercase URL path segment.
 SPORTS_PATH_MARKER = "sports"
 
 # What: Path prefix of the public per-sport sportsbook routes.
-# Use case: A sport route is turned into the page the capture walks.
+# Use case: Discovered sport links are filtered and resolved with it.
 # Format: Absolute path without a trailing slash.
 SPORTS_PATH = f"/es/{SPORTS_PATH_MARKER}"
 
+# What: Public route of the sport directory.
+# Use case: Start of every wide capture, because it is the only page that names
+# every sport the site offers.
+# Format: Absolute path without a trailing slash.
+SPORT_DIRECTORY_PATH = f"{SPORTS_PATH}/todas"
+
+# What: Path segment that introduces the competition routes of a sport.
+# Use case: A country or tournament coupon hangs off the sport under it.
+# Format: Single lowercase URL path segment.
+APUESTAS_PATH_SEGMENT = "apuestas"
+
+# What: Path segment of a sport's competition directory.
+# Use case: Lists every country, tournament, and league coupon of the sport.
+# Format: Single lowercase URL path segment.
+COMPETITIONS_PATH_SEGMENT = "competiciones"
+
+# What: Path template of a sport's competition directory.
+# Use case: Builds the directory page of each discovered sport.
+# Format: Format string taking the sport route segment.
+COMPETITION_DIRECTORY_TEMPLATE = (
+    f"{SPORTS_PATH}/{{route}}/{APUESTAS_PATH_SEGMENT}/{COMPETITIONS_PATH_SEGMENT}"
+)
+
 # What: Path template of a sport's public page.
-# Use case: Builds the route the capture opens for each configured sport.
+# Use case: Builds the page a discovered sport route names.
 # Format: Format string taking the sport route segment.
 SPORT_PATH_TEMPLATE = f"{SPORTS_PATH}/{{route}}"
 
-# What: Sport routes captured in one run.
-# Business rule: The football hub is the main pre-match coupon, and tennis and
-# basketball are the two other public sports that price result markets without
-# leaving the sport list. Bwin renumbers its routes, so a stale route that
-# redirects is tolerated and a route that fails is skipped.
-# Format: Ordered tuple of public sport route segments.
-CAPTURE_ROUTES = ("fútbol-4", "tenis-5", "baloncesto-7")
+# What: Directory entries that are views rather than sports.
+# Business rule: The sport directory lists the live coupon, today's coupon, and
+# navigation routes beside the sports, and only a route that names a sport owns a
+# coupon worth capturing.
+# Format: Tuple of lowercase route segments.
+NON_SPORT_ROUTE_SEGMENTS = (
+    "todas",
+    "hoy",
+    "directo",
+    "news",
+    "betbuilderplus",
+    "apuestas",
+)
+
+# What: First-level directory segments that list entries instead of pricing them.
+# Business rule: A sport's competition directory links itself, and a route that
+# only lists other routes owns no coupon to capture.
+# Format: Tuple of lowercase route segments.
+DIRECTORY_ONLY_SEGMENTS = (COMPETITIONS_PATH_SEGMENT,)
 
 # What: CSS selector for a rendered competition group.
 # Use case: One group per competition is read together with its column headers.
@@ -102,13 +153,23 @@ SCROLL_CONTAINER_SELECTOR = ".ng-scroll-viewport"
 # Format: CSS selector.
 EVENT_LINK_SELECTOR = "a.grid-info-wrapper"
 
-# What: Label the cookie notice's accept button carries.
+# What: CSS selector for one day tab of a coupon calendar.
+# Use case: Each tab holds one day of the coupon, and every tab is walked.
+# Format: CSS element selector.
+DAY_TAB_SELECTOR = 'ms-calendar-date-selector button[role="tab"]'
+
+# What: CSS selector for one entry of a lazily rendered link list.
+# Use case: The sport directory and the competition directories render their
+# entries in batches, and this element is how many have arrived.
+# Format: CSS selector.
+LIST_ITEM_SELECTOR = "ms-list-item a[href]"
+
+# What: Labels the cookie notice's accept button can carry.
 # Business rule: The notice covers the coupon until its accept button is
-# activated, so every captured page is cleared of it first. Bwin labels the
-# button ``Aceptar`` followed by the scope it accepts, so the scope is matched
-# as well rather than pinned to one variant.
-# Format: Button label substring matched case-insensitively.
-CONSENT_ACCEPT_LABEL = "Aceptar"
+# activated, and Bwin labels it ``Aceptar`` followed by the scope it accepts, so
+# every variant is tried and the first that exists is activated.
+# Format: Ordered tuple of button label substrings.
+CONSENT_ACCEPT_LABELS = ("Aceptar todo", "Aceptar todas", "Aceptar")
 
 # What: Locale and time zone asked of the captured browser.
 # Business rule: Bwin labels its markets and kickoff times in Spanish civil time,
@@ -128,51 +189,105 @@ COUPON_VIEWPORT = {"width": 1440, "height": 1400}
 # Units: Milliseconds.
 CONSENT_BUTTON_TIMEOUT_MS = 5_000
 
-# What: Timeout for a sport page's coupon to finish rendering.
-# Business rule: The grid needs several seconds before it creates its first
-# group, so this bounds only the pages that genuinely render no coupon.
+# What: Timeout for one page's coupon to finish rendering.
+# Business rule: The grid needs seconds after a navigation before it creates its
+# first group, and a coupon is rebuilt in place when a day tab is activated, so
+# this bounds the pages that render no coupon at all while staying short enough
+# to walk the whole route tree.
 # Units: Milliseconds.
-COUPON_RENDER_TIMEOUT_MS = 30_000
+COUPON_RENDER_TIMEOUT_MS = 18_000
 
-# What: Interval between checks that a sport page has finished rendering.
-# Business rule: Groups and event rows arrive in batches, so the counts are
-# polled until they stop growing rather than read once.
+# What: Timeout for one coupon to render on a per-competition route.
+# Business rule: Several entries of a sport are directory pages rather than
+# coupons, so their render wait is shorter than a sport coupon's to keep the walk
+# over every entry affordable.
 # Units: Milliseconds.
-RENDER_POLL_MS = 1_000
+COUPON_ENTRY_TIMEOUT_MS = 10_000
 
-# What: Number of settled polls that end the render wait.
-# Business rule: Two unchanged polls in a row mean the grid stopped arriving,
-# while a single quiet poll can be the gap between two batches.
+# What: Interval between checks that a page has finished rendering.
+# Business rule: Groups and event rows arrive in batches, so the coupon state is
+# polled until it stops changing rather than read once.
+# Units: Milliseconds.
+RENDER_POLL_MS = 700
+
+# What: Number of unchanged polls that end a render wait.
+# Business rule: A day tab tears the coupon down and rebuilds it, so the first
+# event link is part of the polled state and a few quiet polls are needed before
+# the rebuild can be called finished.
 # Units: Count of consecutive polls.
-STABLE_POLLS = 2
+STABLE_POLLS = 3
+
+# What: Greatest number of day tabs walked on one route.
+# Business rule: The calendar widget lists the days it has, and the bound keeps a
+# page that keeps adding tabs from looping without end.
+# Units: Count of tabs.
+DAY_TAB_LIMIT = 14
 
 # What: Distance scrolled towards the end of a coupon per step.
 # Business rule: The grid creates a group only once scrolling reaches it, so the
-# viewport is walked in viewport-sized steps until the position stops moving.
+# coupon is walked in viewport-sized steps until it stops growing.
 # Units: CSS pixels.
-SCROLL_STEP_PX = 900
+SCROLL_STEP_PX = 1_200
 
-# What: Time one scroll step is given to settle.
+# What: Time one coupon scroll step is given to settle.
 # Business rule: A step must be long enough for the grid to create and price the
 # groups it reveals.
 # Units: Milliseconds.
-SCROLL_SETTLE_MS = 1_500
+SCROLL_SETTLE_MS = 1_200
 
-# What: Greatest number of scroll steps used on one page.
-# Business rule: A step can reveal further groups, and the bound keeps a page
+# What: Greatest number of scroll steps used on one coupon.
+# Business rule: A step can reveal further groups, and the bound keeps a coupon
 # that keeps growing from looping without end.
 # Units: Count of steps.
-SCROLL_STEPS = 60
+SCROLL_STEPS = 120
 
-# What: Number of unchanged scroll steps that end the scroll walk.
+# What: Number of unchanged scroll steps that end a scroll walk.
 # Business rule: A coupon has been read to its end once the scroll position and
 # the captured row count both stop growing.
 # Units: Count of consecutive steps.
 SCROLL_SETTLED_STEPS = 2
 
-# What: Page script that reads the coupon groups of one sport page.
-# Business rule: The grid rebuilds rows as the coupon scrolls, so every step
-# reports the rows it currently holds and the capture merges them by event link.
+# What: Distance scrolled down a directory page per step.
+# Business rule: A directory renders its entries only once scrolling reaches
+# them, so the page is scrolled until the entry count stops growing.
+# Units: CSS pixels.
+LIST_SCROLL_PX = 1_500
+
+# What: Time one directory scroll step is given to settle.
+# Business rule: A step must be long enough for the next batch of entries.
+# Units: Milliseconds.
+LIST_SCROLL_SETTLE_MS = 1_500
+
+# What: Greatest number of scroll steps used on one directory page.
+# Units: Count of steps.
+LIST_SCROLL_STEPS = 30
+
+# What: Number of unchanged directory steps that end the directory walk.
+# Units: Count of consecutive steps.
+LIST_SETTLED_STEPS = 2
+
+# What: Page script that reads the coupon state used to detect a settled page.
+# Business rule: A day tab rebuilds the coupon, so the group count, the row
+# count, and the first event link are read together and their stability is what
+# tells the capture that the rebuild finished.
+# Format: JavaScript arrow function taking the selectors to read.
+COUPON_STATE_SCRIPT = """
+(selectors) => {
+  const groups = document.querySelectorAll(selectors.group);
+  const first = groups.length ? groups[0].querySelector(selectors.link) : null;
+  return [
+    groups.length,
+    document.querySelectorAll(selectors.row).length,
+    first ? first.getAttribute('href') : '',
+  ];
+}
+"""
+
+# What: Page script that reads one coupon, one market grid at a time.
+# Business rule: The grid rebuilds rows while a coupon scrolls, so each step
+# reports the rows it holds together with the event link they are merged under.
+# A row that names a tournament instead of participants prices a combination bet
+# rather than a match result, so it is left out of the capture.
 # Format: JavaScript arrow function taking the selectors to read.
 CAPTURE_GROUPS_SCRIPT = """
 (selectors) => {
@@ -188,8 +303,13 @@ CAPTURE_GROUPS_SCRIPT = """
       header: header ? header.outerHTML : '',
       rows: [...group.querySelectorAll(selectors.row)].map(node => {
         const link = node.querySelector(selectors.link);
-        return { key: link ? link.getAttribute('href') : '', html: node.outerHTML };
-      }).filter(row => row.key && row.html),
+        return {
+          key: link ? link.getAttribute('href') : '',
+          html: node.outerHTML,
+          participants: node.querySelector(selectors.participant),
+        };
+      }).filter(row => row.key && row.html && row.participants)
+        .map(row => ({ key: row.key, html: row.html })),
     };
   };
   return [...document.querySelectorAll(selectors.group)].map(record)
@@ -211,6 +331,60 @@ SCROLL_COUPON_SCRIPT = """
 }
 """
 
+# What: Page script that returns the coupon viewport to its top.
+# Business rule: A day tab keeps the viewport where it was, so scrolling to the
+# top before reading a tab keeps that day's first events from being skipped.
+# Format: JavaScript arrow function taking the container selector.
+RESET_COUPON_SCRIPT = """
+(container) => {
+  const node = document.querySelector(container) || document.documentElement;
+  node.scrollTop = 0;
+  return node.scrollTop;
+}
+"""
+
+# What: Page script that reads the day tabs of a coupon calendar.
+# Business rule: Which days a sport offers is rendered, not fixed, so the tabs
+# are discovered per page instead of assumed.
+# Format: JavaScript arrow function taking the tab selector.
+DAY_TABS_SCRIPT = """
+(selector) => [...document.querySelectorAll(selector)].map(node => ({
+  id: node.id,
+  selected: node.getAttribute('aria-selected') === 'true',
+})).filter(tab => tab.id)
+"""
+
+# What: Page script that activates one day tab.
+# Business rule: A day tab is a button that rebuilds the coupon in place, so it
+# is activated by id instead of by navigating.
+# Format: JavaScript arrow function taking the tab id.
+SELECT_TAB_SCRIPT = """
+(id) => {
+  const node = document.getElementById(id);
+  if (!node) return false;
+  node.click();
+  return true;
+}
+"""
+
+# What: Page script that reads the links of a rendered directory page.
+# Business rule: Routes are discovered from the page the site rendered, so a
+# sport or competition Bwin adds or renumbers is picked up without a code change.
+# Format: JavaScript arrow function taking the path fragment links must contain.
+PAGE_LINKS_SCRIPT = """
+(needle) => [...new Set([...document.querySelectorAll('a[href]')]
+  .map(node => node.getAttribute('href'))
+  .filter(href => href && href.includes(needle)))].slice(0, 400)
+"""
+
+# What: Page script that counts the entries rendered on a directory page.
+# Business rule: Directory entries arrive in batches while the page scrolls, so
+# this count is what the directory walk waits to settle.
+# Format: JavaScript arrow function taking the entry selector.
+LIST_COUNT_SCRIPT = """
+(selector) => document.querySelectorAll(selector).length
+"""
+
 
 class CapturedGroup(NamedTuple):
     """
@@ -224,23 +398,90 @@ class CapturedGroup(NamedTuple):
         Market names the grid header gave the group's market columns.
     header : str
         Outer HTML of the group header, naming the competition and its columns.
+    source : str
+        URL of the page the group's rows were read from.
     rows : dict[str, str]
         Outer HTML of the group's event rows, keyed by event link.
 
     Note
     ----
-    Rows are keyed by link because the grid rebuilds them while the coupon
+    Rows are keyed by link because the grid rebuilds them while a coupon
     scrolls, so the same event can be reported by several capture steps.
     """
 
     competition: str
     titles: tuple[str, ...]
     header: str
+    source: str
     rows: dict[str, str]
 
 
 class BwinScrapeError(BwinError):
     """A live capture failed or returned no trustworthy HTML."""
+
+
+def sport_routes_from(hrefs: list[str]) -> list[str]:
+    """
+    Read the sport routes a rendered directory page links to.
+
+    Parameters
+    ----------
+    hrefs : list[str]
+        Link targets the directory page rendered.
+
+    Returns
+    -------
+    list[str]
+        Unique sport route segments in directory order.
+
+    Note
+    ----
+    Views the directory lists beside the sports, such as the live and today
+    coupons, are dropped so only a route that names a sport is captured.
+    """
+    routes: list[str] = []
+    for href in hrefs:
+        segment = _sport_segment(href)
+        if not segment or segment in NON_SPORT_ROUTE_SEGMENTS or segment in routes:
+            continue
+        routes.append(segment)
+    return routes
+
+
+def competition_routes_from(hrefs: list[str], route: str) -> list[str]:
+    """
+    Read the competition routes a rendered directory page links to.
+
+    Parameters
+    ----------
+    hrefs : list[str]
+        Link targets the directory page rendered.
+    route : str
+        Sport route segment the entries must belong to.
+
+    Returns
+    -------
+    list[str]
+        Unique entries of the sport, in directory order.
+
+    Note
+    ----
+    Only the first level of the directory is returned, because a country or
+    tournament coupon aggregates the leagues it contains and the deeper routes it
+    links to are its own subsets.
+    """
+    prefix = f"{SPORTS_PATH}/{route}/{APUESTAS_PATH_SEGMENT}/"
+    routes: list[str] = []
+    for href in hrefs:
+        path = unquote(urlsplit(href).path)
+        if not path.startswith(prefix):
+            continue
+        segment = path[len(prefix) :].strip("/")
+        if not segment or "/" in segment or segment in DIRECTORY_ONLY_SEGMENTS:
+            continue
+        if segment not in routes:
+            routes.append(segment)
+    return routes
 
 
 def scrape_bwin(
@@ -249,9 +490,10 @@ def scrape_bwin(
     headless: bool = True,
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
     url: str = "",
+    sports_only: bool = False,
 ) -> tuple[Path, str]:
     """
-    Capture public Bwin sport pages and save the raw HTML.
+    Capture Bwin's public pre-match coupon and save the raw HTML.
 
     Parameters
     ----------
@@ -262,12 +504,15 @@ def scrape_bwin(
     timeout_ms : int
         Maximum wait in milliseconds for navigation and DOM operations.
     url : str
-        Bwin page URL to open, empty to capture every configured sport.
+        Single page to capture, empty to discover and walk every route.
+    sports_only : bool
+        Whether to skip the per-country and per-tournament coupons of each
+        sport.
 
     Returns
     -------
     tuple[Path, str]
-        Saved raw HTML path and the final URL reached after redirects.
+        Saved raw HTML path and the final URL of the first captured page.
 
     Raises
     ------
@@ -275,21 +520,25 @@ def scrape_bwin(
         If the live capture cannot produce trustworthy HTML.
     """
     captured_at = datetime.now(timezone.utc)
-    targets = [url] if url else list(CAPTURE_ROUTES)
-    html, final_url = _capture_pages(targets, headless=headless, timeout_ms=timeout_ms)
+    html, final_url = _capture_pages(
+        url, sports_only, headless=headless, timeout_ms=timeout_ms
+    )
     return save_raw_html(data_dir, html, captured_at), final_url
 
 
 def _capture_pages(
-    targets: list[str], *, headless: bool, timeout_ms: int
+    url: str, sports_only: bool, *, headless: bool, timeout_ms: int
 ) -> tuple[str, str]:
     """
-    Render every requested page in one fresh browser.
+    Render every requested route in one fresh browser.
 
     Parameters
     ----------
-    targets : list[str]
-        Pages to capture, as absolute URLs or sport route segments.
+    url : str
+        Single page to capture, empty to discover and walk every route.
+    sports_only : bool
+        Whether to skip the per-country and per-tournament coupons of each
+        sport.
     headless : bool
         Whether Chromium runs without a visible window.
     timeout_ms : int
@@ -307,7 +556,7 @@ def _capture_pages(
 
     Note
     ----
-    One browser is reused for every page, because a fresh session per page is
+    One browser is reused for every route, because a fresh session per route is
     what makes Bwin serve an interstitials-only coupon.
     """
     with sync_playwright() as playwright:
@@ -318,23 +567,26 @@ def _capture_pages(
                 user_agent=USER_AGENT,
                 viewport=COUPON_VIEWPORT,
             )
-            return _walk_sport_pages(context, targets, timeout_ms)
+            return _walk_pages(context, url, sports_only, timeout_ms)
         finally:
             browser.close()
 
 
-def _walk_sport_pages(
-    context: BrowserContext, targets: list[str], timeout_ms: int
+def _walk_pages(
+    context: BrowserContext, url: str, sports_only: bool, timeout_ms: int
 ) -> tuple[str, str]:
     """
-    Capture every requested page and combine the groups they rendered.
+    Capture every route the capture covers and combine the groups they rendered.
 
     Parameters
     ----------
     context : BrowserContext
         Browser context the capture pages are created in.
-    targets : list[str]
-        Pages to capture, as absolute URLs or sport route segments.
+    url : str
+        Single page to capture, empty to discover and walk every route.
+    sports_only : bool
+        Whether to skip the per-country and per-tournament coupons of each
+        sport.
     timeout_ms : int
         Maximum wait in milliseconds for navigation and DOM operations.
 
@@ -347,67 +599,303 @@ def _walk_sport_pages(
     ------
     BwinScrapeError
         If no page renders a single event row.
+
+    Note
+    ----
+    A single page URL captures that page only, while discovery captures every
+    sport coupon and, unless they are excluded, the country and tournament
+    coupons of every sport.
     """
-    parts: list[str] = []
-    first_url = ""
-    for target in targets:
-        captured = _capture_one_sport(context, target, timeout_ms)
-        if captured is None:
-            continue
-        page_url, part = captured
-        first_url = first_url or page_url
-        parts.append(part)
+    with_competitions = not (sports_only or url)
+    targets = [url] if url else _discover_routes(context, timeout_ms)
+    parts, first_url = _capture_all(context, targets, with_competitions, timeout_ms)
     if not parts:
         raise BwinScrapeError("No event rows were rendered on any captured page")
     return _wrap_groups(parts), first_url
 
 
-def _capture_one_sport(
-    context: BrowserContext, target: str, timeout_ms: int
+def _capture_all(
+    context: BrowserContext, targets: list[str], with_competitions: bool, timeout_ms: int
+) -> tuple[list[str], str]:
+    """
+    Capture the coupon of every target route.
+
+    Parameters
+    ----------
+    context : BrowserContext
+        Browser context the capture pages are created in.
+    targets : list[str]
+        Routes or absolute URLs to capture.
+    with_competitions : bool
+        Whether each sport's country and tournament coupons are walked too.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    tuple[list[str], str]
+        Marked group wrappers and the final URL of the first captured route.
+
+    Note
+    ----
+    A route that renders no coupon is skipped instead of failing the capture, so
+    one unavailable sport cannot discard the rest of the run.
+    """
+    parts: list[str] = []
+    first_url = ""
+    for target in targets:
+        captured = _capture_sport(context, target, with_competitions, timeout_ms)
+        if captured is None:
+            continue
+        page_url, part = captured
+        first_url = first_url or page_url
+        parts.append(part)
+    return parts, first_url
+
+
+def _discover_routes(context: BrowserContext, timeout_ms: int) -> list[str]:
+    """
+    Read every sport route the site's directory links to.
+
+    Parameters
+    ----------
+    context : BrowserContext
+        Browser context the directory page is created in.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    list[str]
+        Sport route segments in directory order.
+
+    Raises
+    ------
+    BwinScrapeError
+        If the directory does not load or names no sport.
+    """
+    page = context.new_page()
+    page.set_default_timeout(timeout_ms)
+    try:
+        url = f"{BASE_URL}{SPORT_DIRECTORY_PATH}"
+        if not _open_page(page, url, timeout_ms):
+            raise BwinScrapeError(f"Bwin sport directory did not load: {url}")
+        _reveal_lists(page)
+        routes = sport_routes_from(_page_links(page, SPORTS_PATH))
+    finally:
+        page.close()
+    if not routes:
+        raise BwinScrapeError("No sport routes were rendered on the Bwin directory")
+    return routes
+
+
+def _capture_sport(
+    context: BrowserContext, target: str, with_competitions: bool, timeout_ms: int
 ) -> tuple[str, str] | None:
     """
-    Capture the coupon of one sport page.
+    Capture the coupon of one route in a page of its own.
 
     Parameters
     ----------
     context : BrowserContext
         Browser context the page is created in.
     target : str
-        Absolute URL or sport route segment to open.
+        Sport route segment or absolute URL to open.
+    with_competitions : bool
+        Whether the sport's country and tournament coupons are walked too.
     timeout_ms : int
         Maximum wait in milliseconds for navigation and DOM operations.
 
     Returns
     -------
     tuple[str, str] or None
-        Final URL and the page's marked groups, or None when the page renders no
-        event row.
-
-    Note
-    ----
-    A sport page that is unavailable or slow is skipped instead of failing the
-    capture, so one bad route cannot discard the rest of the run.
+        Final URL and the route's marked groups, or None when it renders no
+        coupon.
     """
     page = context.new_page()
     page.set_default_timeout(timeout_ms)
     try:
-        if not _open_sport_page(page, target, timeout_ms):
-            return None
-        return page.url, _capture_rows(page)
+        return _read_route(page, target, with_competitions, timeout_ms)
     finally:
         page.close()
 
 
-def _open_sport_page(page: Page, target: str, timeout_ms: int) -> bool:
+def _read_route(
+    page: Page, target: str, with_competitions: bool, timeout_ms: int
+) -> tuple[str, str] | None:
     """
-    Open a sport page and clear its cookie notice.
+    Read the coupon of one route, and of the entries that route lists.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page to navigate and read.
+    target : str
+        Sport route segment, absolute path, or absolute URL to open.
+    with_competitions : bool
+        Whether the sport's country and tournament coupons are walked too.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    tuple[str, str] or None
+        Final URL and the route's marked groups, or None when it renders no
+        coupon.
+    """
+    if not _open_page(page, _absolute_url(target), timeout_ms):
+        return None
+    sport = _sport_segment(page.url)
+    groups: dict[str, CapturedGroup] = {}
+    _read_coupon(page, groups, COUPON_RENDER_TIMEOUT_MS)
+    if with_competitions:
+        _read_competitions(page, sport, groups, timeout_ms)
+    if not groups:
+        return None
+    return page.url, _render_groups(groups, sport)
+
+
+def _read_competitions(
+    page: Page, sport: str, groups: dict[str, CapturedGroup], timeout_ms: int
+) -> None:
+    """
+    Capture the country and tournament coupons a sport's directory lists.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page the competition coupons are read in.
+    sport : str
+        Sport route segment whose entries are walked.
+    groups : dict[str, CapturedGroup]
+        Groups captured so far, extended with the entries' groups.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Note
+    ----
+    The directory renders its entries in batches, so it is scrolled until the
+    entry count settles before the entries are read.
+    """
+    if not _open_page(page, _absolute_url(_competition_directory(sport)), timeout_ms):
+        return
+    prefix = f"{SPORTS_PATH}/{sport}/{APUESTAS_PATH_SEGMENT}/"
+    _reveal_lists(page)
+    for entry in competition_routes_from(_page_links(page, prefix), sport):
+        _capture_entry(page, f"{prefix}{entry}", groups, timeout_ms)
+
+
+def _capture_entry(
+    page: Page, route: str, groups: dict[str, CapturedGroup], timeout_ms: int
+) -> None:
+    """
+    Capture the coupon of one country or tournament route.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page the entry is read in.
+    route : str
+        Absolute path of the entry to open.
+    groups : dict[str, CapturedGroup]
+        Groups captured so far, extended with the entry's groups.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Note
+    ----
+    An entry whose page renders no coupon is skipped, because several entries of
+    a sport are directory pages rather than coupons, and an entry the browser
+    refuses or aborts is skipped as well, so one unavailable route cannot discard
+    the sport's other coupons.
+    """
+    try:
+        if not _open_page(page, _absolute_url(route), timeout_ms):
+            return
+        _read_coupon(page, groups, COUPON_ENTRY_TIMEOUT_MS)
+    except PlaywrightError:
+        return
+
+
+def _read_coupon(page: Page, groups: dict[str, CapturedGroup], timeout_ms: int) -> None:
+    """
+    Capture one route's coupon, one calendar day at a time.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page showing the route's coupon.
+    groups : dict[str, CapturedGroup]
+        Groups captured so far, extended with this route's groups.
+    timeout_ms : int
+        Maximum wait in milliseconds for the coupon to render.
+
+    Note
+    ----
+    A route without a coupon contributes nothing, and a route whose calendar
+    lists several days contributes every day of it.
+    """
+    if not _await_coupon(page, timeout_ms):
+        return
+    _walk_coupon(page, groups)
+    for tab in _day_tabs(page)[:DAY_TAB_LIMIT]:
+        _open_day_tab(page, tab, timeout_ms)
+        _walk_coupon(page, groups)
+
+
+def _open_day_tab(page: Page, tab: dict, timeout_ms: int) -> None:
+    """
+    Activate one day tab of the coupon calendar.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the coupon.
+    tab : dict
+        Day tab record read from the calendar.
+    timeout_ms : int
+        Maximum wait in milliseconds for the rebuilt coupon to render.
+
+    Note
+    ----
+    The tab that is already active needs no activation, and a tab that rebuilds
+    the coupon is waited for before the coupon is read again.
+    """
+    if tab["selected"]:
+        return
+    page.evaluate(SELECT_TAB_SCRIPT, tab["id"])
+    page.evaluate(RESET_COUPON_SCRIPT, SCROLL_CONTAINER_SELECTOR)
+    _await_coupon(page, timeout_ms)
+
+
+def _day_tabs(page: Page) -> list[dict]:
+    """
+    Read the day tabs the coupon calendar renders.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the coupon.
+
+    Returns
+    -------
+    list[dict]
+        One record per day tab in calendar order, empty when the route renders
+        no calendar.
+    """
+    return page.evaluate(DAY_TABS_SCRIPT, DAY_TAB_SELECTOR)
+
+
+def _open_page(page: Page, url: str, timeout_ms: int) -> bool:
+    """
+    Open a page and clear its cookie notice.
 
     Parameters
     ----------
     page : Page
         Browser page to navigate.
-    target : str
-        Absolute URL or sport route segment to open.
+    url : str
+        Absolute URL to open.
     timeout_ms : int
         Maximum wait in milliseconds for the navigation.
 
@@ -419,31 +907,12 @@ def _open_sport_page(page: Page, target: str, timeout_ms: int) -> bool:
     Note
     ----
     A failed navigation is reported instead of raised, because a capture keeps
-    the pages it did reach.
+    the routes it did reach.
     """
-    if not _goto(page, _absolute_url(target), timeout_ms):
+    if not _goto(page, url, timeout_ms):
         return False
     _accept_consent(page)
     return True
-
-
-def _absolute_url(target: str) -> str:
-    """
-    Resolve a capture target into the page it names.
-
-    Parameters
-    ----------
-    target : str
-        Absolute URL, or a sport route segment.
-
-    Returns
-    -------
-    str
-        Absolute URL to open.
-    """
-    if target.startswith("http"):
-        return target
-    return f"{BASE_URL}{SPORT_PATH_TEMPLATE.format(route=target)}"
 
 
 def _goto(page: Page, url: str, timeout_ms: int) -> bool:
@@ -467,11 +936,13 @@ def _goto(page: Page, url: str, timeout_ms: int) -> bool:
     Note
     ----
     A failed navigation is reported instead of raised, because a capture keeps
-    the pages it did reach.
+    the routes it did reach. Bwin's client rewrites its own route while a page
+    loads, which aborts the navigation the browser started, so an aborted
+    navigation is one of the outcomes a route can have.
     """
     try:
         response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-    except PlaywrightTimeoutError:
+    except PlaywrightError:
         return False
     return response is None or response.status < 400
 
@@ -487,76 +958,61 @@ def _accept_consent(page: Page) -> None:
 
     Note
     ----
-    A page without the notice is not an error, so the click is bounded and
+    A page without the notice is not an error, so every click is bounded and
     swallowed.
     """
-    button = page.get_by_role("button", name=CONSENT_ACCEPT_LABEL, exact=False)
-    if not button.count():
+    for label in CONSENT_ACCEPT_LABELS:
+        button = page.get_by_role("button", name=label, exact=False)
+        if not button.count():
+            continue
+        try:
+            button.first.click(timeout=CONSENT_BUTTON_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            continue
+        page.wait_for_timeout(RENDER_POLL_MS)
         return
-    try:
-        button.first.click(timeout=CONSENT_BUTTON_TIMEOUT_MS)
-    except PlaywrightTimeoutError:
-        return
-    page.wait_for_timeout(RENDER_POLL_MS)
 
 
-def _capture_rows(page: Page) -> str:
+def _await_coupon(page: Page, timeout_ms: int) -> bool:
     """
-    Read the coupon of the page that is already open.
-
-    Parameters
-    ----------
-    page : Page
-        Browser page showing a rendered coupon.
-
-    Returns
-    -------
-    str
-        Marked group wrappers holding every event row that was rendered, empty
-        when the page rendered none.
-    """
-    if not _await_coupon(page):
-        return ""
-    return _walk_coupon(page)
-
-
-def _await_coupon(page: Page) -> bool:
-    """
-    Wait until the coupon's competition groups stop arriving.
+    Wait until the coupon of the open page stops being rebuilt.
 
     Parameters
     ----------
     page : Page
         Browser page holding the coupon.
+    timeout_ms : int
+        Maximum wait in milliseconds for the coupon to settle.
 
     Returns
     -------
     bool
-        True when at least one group rendered.
+        True when the page settled with at least one competition group.
 
     Note
     ----
-    The grid is built after the document loads and creates groups in batches, so
-    a single fixed sleep either reads a half-built coupon or wastes time on a
-    sport with no events. Polling until the counts stop growing adapts to both.
+    The grid is built after the document loads and is rebuilt in place when a
+    day tab is activated, so the group count, the row count, and the first event
+    link are polled together until they stop changing. A page that never renders
+    a group is reported instead of waited for.
     """
     elapsed = 0
     stable = 0
-    previous = (-1, -1)
-    while elapsed < COUPON_RENDER_TIMEOUT_MS:
-        counts = _coupon_counts(page)
-        stable = stable + 1 if counts == previous else 0
-        previous = counts
-        if counts[0] and stable >= STABLE_POLLS:
+    previous = None
+    while elapsed < timeout_ms:
+        state = _coupon_state(page)
+        stable = stable + 1 if state == previous else 0
+        previous = state
+        if state[0] and stable >= STABLE_POLLS:
             return True
         page.wait_for_timeout(RENDER_POLL_MS)
         elapsed += RENDER_POLL_MS
-    return bool(previous[0])
+    return False
 
 
-def _coupon_counts(page: Page) -> tuple[int, int]:
+def _coupon_state(page: Page) -> tuple:
     """
-    Count the rendered groups and event rows of the open page.
+    Read the state that tells whether a coupon is still being rebuilt.
 
     Parameters
     ----------
@@ -565,67 +1021,130 @@ def _coupon_counts(page: Page) -> tuple[int, int]:
 
     Returns
     -------
-    tuple[int, int]
-        Number of competition groups and number of event rows.
+    tuple
+        Group count, row count, and first event link of the rendered coupon.
     """
-    counted = page.evaluate(
-        """(selectors) => [
-            document.querySelectorAll(selectors.group).length,
-            document.querySelectorAll(selectors.row).length,
-        ]""",
-        {"group": EVENT_GROUP_SELECTOR, "row": EVENT_ROW_SELECTOR},
+    return tuple(
+        page.evaluate(
+            COUPON_STATE_SCRIPT,
+            {
+                "group": EVENT_GROUP_SELECTOR,
+                "row": EVENT_ROW_SELECTOR,
+                "link": EVENT_LINK_SELECTOR,
+            },
+        )
     )
-    return int(counted[0]), int(counted[1])
 
 
-def _walk_coupon(page: Page) -> str:
+def _walk_coupon(page: Page, groups: dict[str, CapturedGroup]) -> None:
     """
-    Scroll the coupon to its end and read every group it rendered.
+    Scroll the coupon to its end and merge every group it rendered.
 
     Parameters
     ----------
     page : Page
         Browser page showing a rendered coupon.
-
-    Returns
-    -------
-    str
-        Marked group wrappers holding every event row that was rendered.
-    """
-    groups = _read_coupon(page)
-    return _render_groups(groups, _route_of(page.url), page.url)
-
-
-def _read_coupon(page: Page) -> dict[str, CapturedGroup]:
-    """
-    Read the coupon of one page, one scroll step at a time.
-
-    Parameters
-    ----------
-    page : Page
-        Browser page showing a rendered coupon.
-
-    Returns
-    -------
-    dict[str, CapturedGroup]
-        Captured groups in the order they were first seen.
+    groups : dict[str, CapturedGroup]
+        Groups captured so far, extended with the coupon's groups.
 
     Note
     ----
     Each step reads the rows the grid currently holds, and rows an earlier step
     already reported are merged instead of read again.
     """
-    groups: dict[str, CapturedGroup] = {}
     previous = None
     stable = 0
     for _ in range(SCROLL_STEPS):
-        _merge_groups(groups, _read_groups(page))
+        _merge_groups(groups, _read_groups(page), page.url)
         state = (_scroll_coupon(page), _total_rows(groups))
         stable = stable + 1 if state == previous else 0
         previous = state
         if stable >= SCROLL_SETTLED_STEPS:
             break
-    return groups
+
+
+def _scroll_coupon(page: Page) -> int:
+    """
+    Scroll the coupon one step further towards its end.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the coupon.
+
+    Returns
+    -------
+    int
+        Scroll position reached after the step.
+    """
+    position = page.evaluate(
+        SCROLL_COUPON_SCRIPT,
+        {"container": SCROLL_CONTAINER_SELECTOR, "step": SCROLL_STEP_PX},
+    )
+    page.wait_for_timeout(SCROLL_SETTLE_MS)
+    return int(position[1])
+
+
+def _reveal_lists(page: Page) -> None:
+    """
+    Scroll a directory page until its entry list stops arriving.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page showing a directory.
+
+    Note
+    ----
+    A directory renders its entries in batches as the page scrolls, so a single
+    read would see only the first batch.
+    """
+    previous = -1
+    stable = 0
+    for _ in range(LIST_SCROLL_STEPS):
+        page.mouse.wheel(0, LIST_SCROLL_PX)
+        page.wait_for_timeout(LIST_SCROLL_SETTLE_MS)
+        count = _list_count(page)
+        stable = stable + 1 if count == previous else 0
+        previous = count
+        if count and stable >= LIST_SETTLED_STEPS:
+            return
+
+
+def _list_count(page: Page) -> int:
+    """
+    Count the entry links a directory page has rendered.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page showing a directory.
+
+    Returns
+    -------
+    int
+        Number of rendered entry links.
+    """
+    return int(page.evaluate(LIST_COUNT_SCRIPT, LIST_ITEM_SELECTOR))
+
+
+def _page_links(page: Page, needle: str) -> list[str]:
+    """
+    Read the rendered links of a page that contain a path fragment.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the links.
+    needle : str
+        Path fragment a link must contain to be returned.
+
+    Returns
+    -------
+    list[str]
+        Link targets in render order.
+    """
+    return list(page.evaluate(PAGE_LINKS_SCRIPT, needle))
 
 
 def _read_groups(page: Page) -> list[dict]:
@@ -652,11 +1171,14 @@ def _read_groups(page: Page) -> list[dict]:
             "title": GRID_TITLE_SELECTOR,
             "competition": COMPETITION_SELECTOR,
             "link": EVENT_LINK_SELECTOR,
+            "participant": PARTICIPANT_SELECTOR,
         },
     )
 
 
-def _merge_groups(groups: dict[str, CapturedGroup], records: list[dict]) -> None:
+def _merge_groups(
+    groups: dict[str, CapturedGroup], records: list[dict], source: str
+) -> None:
     """
     Add the event rows of one capture step to the groups already read.
 
@@ -666,14 +1188,18 @@ def _merge_groups(groups: dict[str, CapturedGroup], records: list[dict]) -> None
         Groups captured so far, keyed by competition and market titles.
     records : list[dict]
         Group records read from the page in one step.
+    source : str
+        URL of the page the records were read from.
     """
     for record in records:
-        group = _group_for(groups, record)
+        group = _group_for(groups, record, source)
         for row in record["rows"]:
             group.rows.setdefault(row["key"], row["html"])
 
 
-def _group_for(groups: dict[str, CapturedGroup], record: dict) -> CapturedGroup:
+def _group_for(
+    groups: dict[str, CapturedGroup], record: dict, source: str
+) -> CapturedGroup:
     """
     Read, or start, the captured group one page record describes.
 
@@ -683,6 +1209,8 @@ def _group_for(groups: dict[str, CapturedGroup], record: dict) -> CapturedGroup:
         Groups captured so far, keyed by competition and market titles.
     record : dict
         Group record read from the page.
+    source : str
+        URL of the page the record was read from.
 
     Returns
     -------
@@ -702,6 +1230,7 @@ def _group_for(groups: dict[str, CapturedGroup], record: dict) -> CapturedGroup:
         competition=record["competition"],
         titles=tuple(record["titles"]),
         header=record["header"],
+        source=source,
         rows={},
     )
     groups[key] = group
@@ -743,29 +1272,7 @@ def _total_rows(groups: dict[str, CapturedGroup]) -> int:
     return sum(len(group.rows) for group in groups.values())
 
 
-def _scroll_coupon(page: Page) -> int:
-    """
-    Scroll the coupon one step further towards its end.
-
-    Parameters
-    ----------
-    page : Page
-        Browser page holding the coupon.
-
-    Returns
-    -------
-    int
-        Scroll position reached after the step.
-    """
-    position = page.evaluate(
-        SCROLL_COUPON_SCRIPT,
-        {"container": SCROLL_CONTAINER_SELECTOR, "step": SCROLL_STEP_PX},
-    )
-    page.wait_for_timeout(SCROLL_SETTLE_MS)
-    return int(position[1])
-
-
-def _render_groups(groups: dict[str, CapturedGroup], sport: str, source_url: str) -> str:
+def _render_groups(groups: dict[str, CapturedGroup], sport: str) -> str:
     """
     Render every captured group as the wrapper the parser reads.
 
@@ -774,21 +1281,18 @@ def _render_groups(groups: dict[str, CapturedGroup], sport: str, source_url: str
     groups : dict[str, CapturedGroup]
         Captured groups in the order they were first seen.
     sport : str
-        Sport route segment recorded with the groups, empty when the page named
-        no sport.
-    source_url : str
-        Final URL of the page the groups were read from.
+        Sport route segment recorded with the groups.
 
     Returns
     -------
     str
         One marked wrapper per captured group.
     """
-    wrappers = [_group_wrapper(group, sport, source_url) for group in groups.values()]
+    wrappers = [_group_wrapper(group, sport) for group in groups.values()]
     return "\n".join(wrapper for wrapper in wrappers if wrapper)
 
 
-def _group_wrapper(group: CapturedGroup, sport: str, source_url: str) -> str:
+def _group_wrapper(group: CapturedGroup, sport: str) -> str:
     """
     Wrap one captured group into the markup the parser reads.
 
@@ -798,25 +1302,23 @@ def _group_wrapper(group: CapturedGroup, sport: str, source_url: str) -> str:
         Captured group to render.
     sport : str
         Sport route segment recorded with the group.
-    source_url : str
-        Final URL of the page the group was read from.
 
     Returns
     -------
     str
-        Marked group wrapper holding its column headers and event rows.
+        Marked group wrapper holding its header and event rows.
     """
     if not group.rows:
         return ""
     attributes = {
         GROUP_ATTRIBUTE: "",
         SPORT_ATTRIBUTE: sport,
-        SOURCE_ATTRIBUTE: source_url,
+        SOURCE_ATTRIBUTE: group.source,
         COMPETITION_ATTRIBUTE: group.competition,
         MARKETS_ATTRIBUTE: MARKET_TITLE_SEPARATOR.join(group.titles),
     }
     rendered = " ".join(f'{name}="{value}"' for name, value in attributes.items())
-    body = "\n".join([*group.headers, *group.rows.values()])
+    body = "\n".join([group.header, *group.rows.values()])
     return f"<div {rendered}>\n{body}\n</div>"
 
 
@@ -827,7 +1329,7 @@ def _wrap_groups(parts: list[str]) -> str:
     Parameters
     ----------
     parts : list[str]
-        Marked group wrappers, one entry per captured page.
+        Marked group wrappers, one entry per captured route.
 
     Returns
     -------
@@ -842,14 +1344,14 @@ def _wrap_groups(parts: list[str]) -> str:
     )
 
 
-def _route_of(url: str) -> str:
+def _sport_segment(url: str) -> str:
     """
-    Read the sport route segment of a page URL.
+    Read the sport route segment of a URL.
 
     Parameters
     ----------
     url : str
-        Absolute page URL.
+        Absolute or relative URL.
 
     Returns
     -------
@@ -859,11 +1361,50 @@ def _route_of(url: str) -> str:
 
     Note
     ----
-    The segment is read from the final URL, so a stale route that redirected is
-    recorded as the sport the page actually showed.
+    The segment is decoded, because a rendered link and the URL a browser
+    reaches carry the same route with different escaping.
     """
     parts = [part for part in urlsplit(url).path.split("/") if part]
     if SPORTS_PATH_MARKER not in parts:
         return ""
     index = parts.index(SPORTS_PATH_MARKER)
-    return parts[index + 1] if len(parts) > index + 1 else ""
+    return unquote(parts[index + 1]) if len(parts) > index + 1 else ""
+
+
+def _competition_directory(route: str) -> str:
+    """
+    Build the path of a sport's competition directory.
+
+    Parameters
+    ----------
+    route : str
+        Sport route segment.
+
+    Returns
+    -------
+    str
+        Absolute path of the directory.
+    """
+    return COMPETITION_DIRECTORY_TEMPLATE.format(route=route)
+
+
+def _absolute_url(target: str) -> str:
+    """
+    Resolve a capture target into the page it names.
+
+    Parameters
+    ----------
+    target : str
+        Absolute URL, absolute path, or sport route segment.
+
+    Returns
+    -------
+    str
+        Absolute URL to open.
+    """
+    if target.startswith("http"):
+        return target
+    if target.startswith("/"):
+        return f"{BASE_URL}{target}"
+    return f"{BASE_URL}{SPORT_PATH_TEMPLATE.format(route=target)}"
+

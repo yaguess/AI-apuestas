@@ -1,0 +1,552 @@
+"""Read-only Playwright capture of OlyBet's public pre-match coupons.
+
+OlyBet runs on Sportradar's Sportnco platform, a server-rendered Vue application
+whose every route is drawn from one component document that the app requests
+from the platform's own data-tree endpoint. The capture therefore reproduces the
+app's own data requests, one per route, and records the event payloads the app
+receives: no request parameters are invented, they are the ones the app sends
+for the route itself.
+
+Every sport coupon the platform publishes is reachable the same way: the sport
+menu lists the sport routes, and each sport coupon carries the pre-match events
+it prices together with every market the provider prices for them. Routes are
+captured in menu order, and a route that answers with nothing is skipped so the
+rest of the coupon is still recorded. The capture keeps to that one request per
+sport, because the endpoint rejects a burst of requests from the same client.
+
+Capturing stops at the JSON checkpoint: the merged payload is written verbatim
+and parsing, plus storage, are a later step that reads the file this module
+returns.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+from urllib.parse import urlsplit
+
+from playwright.sync_api import BrowserContext, Page
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import sync_playwright
+
+from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
+from .errors import OlybetError
+from .storage import save_raw_json
+
+# What: OlyBet public sportsbook entry page.
+# Use case: Default navigation target for live captures; the sport routes the
+# capture visits are discovered from the menu this page's data carries.
+# Format: Absolute HTTPS URL.
+DEFAULT_URL = "https://apuestas.olybet.es/es"
+
+# What: Platform endpoint that serves one component document per route.
+# Business rule: Only this endpoint publishes the event documents the parser
+# reads, so no other traffic is retained.
+# Format: Absolute HTTPS URL.
+DATA_TREE_URL = "https://ws.olybet.es/component/datatree"
+
+# What: Route prefix of a sport coupon.
+# Business rule: The sport menu links sport coupons through this prefix, and
+# only those routes are visited as sports.
+# Format: Absolute path fragment.
+SPORT_ROUTE_PREFIX = "/es/deporte/"
+
+# What: Component holding the sport menu of the application shell.
+# Business rule: Every route carries the shell, so the sport routes are read
+# from it rather than from rendered markup.
+# Format: Lowercase component key.
+SPORT_MENU_COMPONENT = "menu_sport"
+
+# What: Component holding a sport page's featured event sections.
+# Business rule: This is the sport coupon the page shows, and it carries the
+# markets of every event it lists.
+# Format: Lowercase component key.
+FEATURED_COMPONENT = "sport_page_featured"
+
+# What: Capture key holding the component payloads, grouped by route.
+# Business rule: The parser reads this key, and grouping by route preserves the
+# page each payload was captured from.
+# Format: Lowercase object key.
+PAGES_KEY = "pages"
+
+# What: Request context the application sends with every route request.
+# Business rule: The endpoint validates the device, language, and timezone the
+# app declares, so the capture repeats the app's own values verbatim.
+# Format: Dict of provider context fields; ``url_key`` is added per route.
+REQUEST_CONTEXT = {
+    "version": "1.0.1",
+    "device": "web_vuejs_desktop",
+    "lang": "es",
+    "timezone": "Europe/Madrid",
+    "url_params": {},
+}
+
+# What: Request headers the application sends with every route request.
+# Business rule: The endpoint answers JSON only to the app's own content type
+# and declared language.
+# Format: Dict of HTTP header name to value.
+REQUEST_HEADERS = {"content-type": "application/json", "accept-language": "es-ES"}
+
+# What: In-page script that posts one route request and returns its response.
+# Business rule: The request must run in the page's own session so it carries
+# the cookies the endpoint expects, exactly as the app's own requests do.
+# Format: JavaScript arrow function taking ``[url, context, headers]``.
+DATA_TREE_SCRIPT = """
+async ([url, context, headers]) => {
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify({ context: context }),
+    });
+    return { status: response.status, text: await response.text() };
+  } catch (error) {
+    return { status: 0, text: String(error) };
+  }
+}
+"""
+
+# What: Locale and timezone asked of the captured browser.
+# Business rule: Event labels and kickoff times must match the Spanish market
+# the quotes describe.
+# Format: Dict of Playwright browser-context options.
+CAPTURE_CONTEXT_SETTINGS = {"locale": "es-ES", "timezone_id": "Europe/Madrid"}
+
+# What: Viewport asked of the captured browser.
+# Business rule: The application renders its full sport menu only at a desktop
+# width.
+# Format: Dict with the pixel width and height of the page.
+COUPON_VIEWPORT = {"width": 1440, "height": 1200}
+
+# What: Settling time after the entry page opens.
+# Business rule: The application establishes its session and shell before the
+# route requests are answered, so the capture waits once instead of polling.
+# Units: Milliseconds.
+LANDING_SETTLE_MS = 9_000
+
+# What: Pause between route requests.
+# Business rule: The endpoint rejects a burst of route requests, so the capture
+# spaces them out generously instead of firing them back to back.
+# Units: Milliseconds.
+REQUEST_INTERVAL_MS = 900
+
+# What: Attempts made for one route request.
+# Business rule: A throttled request can fail once and still answer on a retry,
+# so a route is not lost to a transient rejection.
+# Format: Positive integer attempt count.
+REQUEST_ATTEMPTS = 2
+
+# What: Pause before retrying a route request that failed.
+# Business rule: The throttling window closes shortly after the rejection.
+# Units: Milliseconds.
+RETRY_SETTLE_MS = 1_500
+
+
+class OlybetScrapeError(OlybetError):
+    """A live capture failed or returned no trustworthy payload."""
+
+
+def scrape_olybet(
+    *,
+    data_dir: Path,
+    headless: bool = True,
+    timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    url: str = DEFAULT_URL,
+) -> tuple[Path, str]:
+    """
+    Capture public OlyBet sport and competition coupons and save the payload.
+
+    Parameters
+    ----------
+    data_dir : Path
+        Root directory for raw captures.
+    headless : bool
+        Whether Chromium runs without a visible window.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+    url : str
+        OlyBet sportsbook URL to discover the sport menu from.
+
+    Returns
+    -------
+    tuple[Path, str]
+        Saved raw payload path and the URL the capture started from.
+
+    Raises
+    ------
+    OlybetScrapeError
+        If the sportsbook cannot be opened or no route yields an event payload.
+
+    Note
+    ----
+    The capture stops at the payload checkpoint. Parsing and storage are a later
+    step that reads the returned file.
+    """
+    captured_at = datetime.now(timezone.utc)
+    payload = _capture_payload(headless=headless, timeout_ms=timeout_ms, url=url)
+    raw_path = save_raw_json(data_dir, payload, captured_at)
+    return raw_path, url
+
+
+def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
+    """
+    Render every public coupon route and merge the payloads it returns.
+
+    Parameters
+    ----------
+    headless : bool
+        Whether Chromium runs without a visible window.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+    url : str
+        OlyBet sportsbook URL to discover the sport menu from.
+
+    Returns
+    -------
+    str
+        Merged JSON payload holding each route's captured component payloads.
+
+    Raises
+    ------
+    OlybetScrapeError
+        If the entry page cannot be opened or no route returns events.
+    """
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=headless)
+        try:
+            context = browser.new_context(
+                user_agent=USER_AGENT,
+                viewport=COUPON_VIEWPORT,
+                **CAPTURE_CONTEXT_SETTINGS,
+            )
+            return _capture_pages(context, url, timeout_ms)
+        finally:
+            browser.close()
+
+
+def _capture_pages(context: BrowserContext, url: str, timeout_ms: int) -> str:
+    """
+    Visit every discoverable coupon route and collect its event payloads.
+
+    Parameters
+    ----------
+    context : BrowserContext
+        Browser context the capture page is created in.
+    url : str
+        OlyBet sportsbook URL to discover the sport menu from.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    str
+        Merged JSON payload holding each route's captured component payloads.
+
+    Raises
+    ------
+    OlybetScrapeError
+        If the entry page cannot be read or no sport coupon returns events.
+    """
+    page = context.new_page()
+    page.set_default_timeout(timeout_ms)
+    try:
+        _open_entry(page, url, timeout_ms)
+        entry = _request_document(page, _url_key(url))
+        if entry is None:
+            raise OlybetScrapeError(f"Could not read the OlyBet data tree for {url}")
+        pages = _coupon_pages(page, _sport_keys(entry))
+    finally:
+        page.close()
+    if not pages:
+        raise OlybetScrapeError("No sport coupon returned an event payload")
+    return json.dumps({PAGES_KEY: pages}, ensure_ascii=False)
+
+
+def _open_entry(page: Page, url: str, timeout_ms: int) -> None:
+    """
+    Open the sportsbook entry page and let its shell render.
+
+    Parameters
+    ----------
+    page : Page
+        Page the capture drives.
+    url : str
+        OlyBet sportsbook URL to open.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation.
+
+    Raises
+    ------
+    OlybetScrapeError
+        If the entry page cannot be opened.
+    """
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+    except PlaywrightError as exc:
+        raise OlybetScrapeError(f"Could not open the OlyBet sportsbook {url}: {exc}") from exc
+    page.wait_for_timeout(LANDING_SETTLE_MS)
+
+
+def _coupon_pages(page: Page, sport_keys: list[str]) -> dict[str, dict[str, Any]]:
+    """
+    Capture every sport coupon the application's own menu lists.
+
+    Parameters
+    ----------
+    page : Page
+        Page the capture drives.
+    sport_keys : list[str]
+        Sport routes discovered from the application's sport menu.
+
+    Returns
+    -------
+    dict[str, dict[str, Any]]
+        Component payloads keyed by the route they were captured from.
+
+    Note
+    ----
+    A sport can be unavailable or price nothing at all; such a coupon is skipped
+    so the remaining sports are still captured.
+    """
+    pages: dict[str, dict[str, Any]] = {}
+    for sport_key in sport_keys:
+        document = _request_document(page, sport_key)
+        if document is not None:
+            pages.update(_page_payload(document, FEATURED_COMPONENT))
+    return pages
+
+
+def _request_document(page: Page, url_key: str) -> dict[str, Any] | None:
+    """
+    Read one route's component document from the platform endpoint.
+
+    Parameters
+    ----------
+    page : Page
+        Page whose session the request runs in.
+    url_key : str
+        Route to request, as the application addresses it.
+
+    Returns
+    -------
+    dict[str, Any] or None
+        The route's component document, or None when every attempt failed.
+
+    Note
+    ----
+    The request is spaced out and retried once, because the endpoint throttles a
+    burst of route requests.
+    """
+    for _attempt in range(REQUEST_ATTEMPTS):
+        page.wait_for_timeout(REQUEST_INTERVAL_MS)
+        result = page.evaluate(
+            DATA_TREE_SCRIPT,
+            [DATA_TREE_URL, _request_context(url_key), REQUEST_HEADERS],
+        )
+        document = _decode_response(result)
+        if document is not None:
+            return document
+        page.wait_for_timeout(RETRY_SETTLE_MS)
+    return None
+
+
+def _request_context(url_key: str) -> dict[str, Any]:
+    """
+    Build the request context of one route.
+
+    Parameters
+    ----------
+    url_key : str
+        Route to request, as the application addresses it.
+
+    Returns
+    -------
+    dict[str, Any]
+        The application's own context fields for that route.
+    """
+    return {**REQUEST_CONTEXT, "url_key": url_key}
+
+
+def _decode_response(result: Any) -> dict[str, Any] | None:
+    """
+    Decode one route response into its component document.
+
+    Parameters
+    ----------
+    result : Any
+        Value the in-page request script returned.
+
+    Returns
+    -------
+    dict[str, Any] or None
+        The decoded document, or None when the response failed or is not a JSON
+        object.
+    """
+    if not isinstance(result, dict) or result.get("status") != 200:
+        return None
+    try:
+        document = json.loads(result.get("text") or "")
+    except json.JSONDecodeError:
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def _page_payload(
+    document: dict[str, Any],
+    component_key: str,
+) -> dict[str, dict[str, Any]]:
+    """
+    Key one route's component payload by the route it belongs to.
+
+    Parameters
+    ----------
+    document : dict[str, Any]
+        Component document of one route.
+    component_key : str
+        Component whose payload should be retained.
+
+    Returns
+    -------
+    dict[str, dict[str, Any]]
+        The payload under the route key, or an empty mapping when the route does
+        not publish that component.
+    """
+    payload = _find_component(document, component_key)
+    if payload is None:
+        return {}
+    return {str(document.get("url_key") or ""): {component_key: payload}}
+
+
+def _find_component(document: dict[str, Any], component_key: str) -> dict[str, Any] | None:
+    """
+    Read one component payload from a route's component tree.
+
+    Parameters
+    ----------
+    document : dict[str, Any]
+        Component document of one route.
+    component_key : str
+        Component to read.
+
+    Returns
+    -------
+    dict[str, Any] or None
+        The component's payload, or None when the tree does not carry it.
+    """
+    for node in _walk_tree(document.get("tree") or {}):
+        if node.get("tree_compo_key") == component_key:
+            payload = node.get("data")
+            return payload if isinstance(payload, dict) else None
+    return None
+
+
+def _walk_tree(node: Any) -> Iterator[dict[str, Any]]:
+    """
+    Walk a route's component tree in document order.
+
+    Parameters
+    ----------
+    node : Any
+        Tree node to start from.
+
+    Returns
+    -------
+    Iterator[dict[str, Any]]
+        Every node of the tree, parents before their children.
+    """
+    if not isinstance(node, dict):
+        return
+    yield node
+    for child in node.get("components") or []:
+        yield from _walk_tree(child)
+
+
+def _sport_keys(document: dict[str, Any]) -> list[str]:
+    """
+    Read the sport routes of the application's own sport menu.
+
+    Parameters
+    ----------
+    document : dict[str, Any]
+        Component document of the entry route.
+
+    Returns
+    -------
+    list[str]
+        Sport routes in menu order, without duplicates.
+    """
+    payload = _find_component(document, SPORT_MENU_COMPONENT)
+    if payload is None:
+        return []
+    keys: list[str] = []
+    for item in _menu_items(payload.get("menu") or []):
+        url = _clean_url(item.get("url"))
+        if url.startswith(SPORT_ROUTE_PREFIX) and url not in keys:
+            keys.append(url)
+    return keys
+
+
+def _menu_items(menu: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Flatten the sport menu into its entries and their children.
+
+    Parameters
+    ----------
+    menu : list[dict[str, Any]]
+        Menu entries as the application publishes them.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Entries followed by the children each entry nests, in menu order.
+
+    Note
+    ----
+    The menu nests the most traded sports under a "live now" entry, so a sport
+    coupon would be missed by reading the top level alone.
+    """
+    items: list[dict[str, Any]] = []
+    for entry in menu:
+        items.append(entry)
+        items.extend(entry.get("menu") or [])
+    return items
+
+
+def _clean_url(value: Any) -> str:
+    """
+    Normalize a provider route into its bare path.
+
+    Parameters
+    ----------
+    value : Any
+        Route taken from a provider link.
+
+    Returns
+    -------
+    str
+        Trimmed path with surrounding whitespace and any trailing slash removed,
+        or an empty string when the link carries no route.
+    """
+    if not isinstance(value, str):
+        return ""
+    return value.strip().rstrip("/")
+
+
+def _url_key(url: str) -> str:
+    """
+    Read the route key the application uses for a URL.
+
+    Parameters
+    ----------
+    url : str
+        Absolute URL to read the route from.
+
+    Returns
+    -------
+    str
+        The URL path without a trailing slash, or ``/`` when the URL has none.
+    """
+    return urlsplit(url).path.rstrip("/") or "/"
+
