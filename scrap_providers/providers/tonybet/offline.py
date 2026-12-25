@@ -1,37 +1,37 @@
-"""Parse a previously saved rendered Bet365 HTML file without a browser."""
+""Parse a previously saved TonyBet JSON capture without a browser."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..common_functions.constants import DEFAULT_OUTPUT_FORMAT
-from ..common_functions.models import Quote
-from .errors import Bet365Error
-from .parser import parse_and_store, parse_homepage_markets
+from ...common_functions.constants import DEFAULT_OUTPUT_FORMAT
+from ...common_functions.models import Quote
+from .errors import TonybetError
+from .parser import parse_and_store, parse_captured_events
 
 
 def parse_html_file(
     *,
     html_file: Path,
     data_dir: Path,
-    output_format: str = DEFAULT_OUTPUT_FORMAT,
     source_url: str,
+    output_format: str = DEFAULT_OUTPUT_FORMAT,
     captured_at: datetime | None = None,
 ) -> tuple[list[Quote], Path, Path]:
     """
-    Read, parse, and append quotes from an existing local HTML capture.
+    Read, parse, and append quotes from an existing local TonyBet capture.
 
     Parameters
     ----------
     html_file : Path
-        Existing UTF-8 rendered HTML capture.
+        Existing UTF-8 JSON capture.
     data_dir : Path
         Root directory for normalized quote storage.
-    output_format : str
-        Quote storage format.
     source_url : str
         URL recorded in normalized quotes.
+    output_format : str
+        Quote storage format.
     captured_at : datetime or None
         Capture timestamp; the current UTC time is used when omitted.
 
@@ -42,26 +42,32 @@ def parse_html_file(
 
     Raises
     ------
-    Bet365Error
+    TonybetError
         If the input does not exist or cannot be parsed and stored.
+
+    Note
+    ----
+    The parameter keeps the name the shared command-line entry point uses for
+    every provider, even though a TonyBet capture holds JSON rather than markup.
     """
     if not html_file.is_file():
-        raise Bet365Error(f"HTML input file does not exist: {html_file}")
+        raise TonybetError(f"Capture file does not exist: {html_file}")
     try:
-        html = html_file.read_text(encoding="utf-8-sig")
+        payload = html_file.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as exc:
-        raise Bet365Error(f"HTML input must be UTF-8: {html_file}") from exc
+        raise TonybetError(f"Capture must be UTF-8: {html_file}") from exc
 
     timestamp = captured_at or datetime.now(timezone.utc)
     raw_path = html_file.resolve()
     quotes, quotes_path = parse_and_store(
-        html,
-        parser=parse_homepage_markets,
+        payload,
+        parser=parse_captured_events,
         data_dir=data_dir,
         output_format=output_format,
         source_url=source_url,
         captured_at=timestamp,
         raw_file=raw_path.as_posix(),
-        error_hint=f"Input HTML: {raw_path}",
+        error_hint=f"Input capture: {raw_path}",
     )
     return quotes, raw_path, quotes_path
+

@@ -1,4 +1,4 @@
-"""CLI: python -m scrap_providers.bet365 [options]."""
+""CLI: python -m scrap_providers.interwetten [options]."""
 
 from __future__ import annotations
 
@@ -8,16 +8,17 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from ..auxiliar_functions.bet365_cli import build_parser
-from ..common_functions.models import Quote
-from .errors import Bet365Error
+from ...auxiliar_functions.interwetten_cli import build_parser
+from ...common_functions.console import configure_console
+from ...common_functions.models import Quote
+from .errors import InterwettenError
 from .offline import parse_html_file
-from .scraper import scrape_bet365
+from .scraper import scrape_interwetten
 
 
-def capture_bet365(args: argparse.Namespace) -> tuple[Path, str]:
+def capture_interwetten(args: argparse.Namespace) -> tuple[Path, str]:
     """
-    Produce the raw HTML capture this run will parse.
+    Produce the raw capture this run will parse.
 
     Parameters
     ----------
@@ -27,22 +28,20 @@ def capture_bet365(args: argparse.Namespace) -> tuple[Path, str]:
     Returns
     -------
     tuple[Path, str]
-        Raw HTML path and the source URL recorded for its quotes.
+        Raw capture path and the source URL recorded for its quotes.
 
     Raises
     ------
-    Bet365ScrapeError
+    InterwettenScrapeError
         If a live capture fails, and the offline path was not requested.
     """
     if args.html_file:
         return args.html_file, args.url
-    return scrape_bet365(
+    return scrape_interwetten(
         data_dir=args.data_dir,
         headless=not args.headed,
         timeout_ms=args.timeout_ms,
         url=args.url,
-        all_tabs=not args.single_tab,
-        all_sections=not args.homepage_only and not args.single_tab,
     )
 
 
@@ -54,12 +53,12 @@ def parse_capture(
     output_format: str,
 ) -> tuple[list[Quote], Path]:
     """
-    Parse a raw HTML capture and append its normalized quotes.
+    Parse a raw capture and append its normalized quotes.
 
     Parameters
     ----------
     raw_path : Path
-        Existing rendered HTML capture to parse.
+        Existing JSON capture to parse.
     source_url : str
         URL recorded in the normalized quotes.
     data_dir : Path
@@ -74,7 +73,7 @@ def parse_capture(
 
     Raises
     ------
-    Bet365Error
+    InterwettenError
         If the capture cannot be read, parsed, or stored.
     """
     quotes, _resolved_path, quotes_path = parse_html_file(
@@ -93,12 +92,12 @@ def print_capture_summary(
     print_json: bool,
 ) -> None:
     """
-    Print captured Bet365 events and output paths.
+    Print captured Interwetten events and output paths.
 
     Parameters
     ----------
     quotes : list[Quote]
-        Normalized quotes captured from Bet365.
+        Normalized quotes captured from Interwetten.
     raw_path : Path
         Path to the raw capture.
     quotes_path : Path
@@ -122,23 +121,24 @@ def print_capture_summary(
 
 def main() -> int:
     """
-    Run the Bet365 capture and parse command.
+    Run the Interwetten capture and parse command.
 
     Returns
     -------
     int
         Zero on success and one when capture or parsing fails.
     """
+    configure_console()
     args = build_parser().parse_args()
     try:
-        raw_path, source_url = capture_bet365(args)
+        raw_path, source_url = capture_interwetten(args)
         quotes, quotes_path = parse_capture(
             raw_path,
             source_url,
             data_dir=args.data_dir,
             output_format=args.format,
         )
-    except (Bet365Error, OSError) as exc:
+    except (InterwettenError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -148,3 +148,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

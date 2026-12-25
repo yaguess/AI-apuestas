@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 from bs4 import BeautifulSoup, Tag
 
-from ..common_functions.models import Quote
+from ...common_functions.models import Quote
 from .errors import Bet365Error, Bet365ParseError
 from .storage import append_quotes
 

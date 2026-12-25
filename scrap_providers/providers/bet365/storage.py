@@ -7,8 +7,8 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from ..common_functions.constants import FORMAT_CSV, FORMAT_JSONL
-from ..common_functions.models import Quote
+from ...common_functions.constants import FORMAT_CSV, FORMAT_JSONL
+from ...common_functions.models import Quote
 
 
 def save_raw_html(data_dir: Path, html: str, captured_at: datetime) -> Path:

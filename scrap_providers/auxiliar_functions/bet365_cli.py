@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from ..bet365.scraper import DEFAULT_TIMEOUT_MS, DEFAULT_URL
+from ..providers.bet365.scraper import DEFAULT_TIMEOUT_MS, DEFAULT_URL
 from ..common_functions.constants import DEFAULT_OUTPUT_FORMAT, OUTPUT_FORMATS
 
 
