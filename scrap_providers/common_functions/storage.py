@@ -1,8 +1,8 @@
 """Provider-parameterized storage for raw captures and normalized quotes.
 
-Providers differ only by their slug: the directory layout, file naming, and
-append rules are the same for every provider, so the logic lives here once and
-each provider passes its own identifier.
+Providers differ only by their slug: one replaceable raw capture and one
+replaceable normalized quote file are used for every provider, so the logic
+lives here once and each provider passes its own identifier.
 """
 
 from __future__ import annotations
@@ -16,14 +16,14 @@ from .constants import FORMAT_CSV, FORMAT_JSONL
 from .models import Quote
 
 # What: Directory name holding raw provider captures.
-# Business rule: Every provider stores its unparsed HTML under the same root so
-# offline parsing can find a capture by provider and day.
+# Business rule: Every provider stores one replaceable unparsed capture under
+# the raw root so offline parsing can find it without dated directories.
 # Format: Single lowercase path segment.
 RAW_DIR_NAME = "raw"
 
 # What: Directory name holding normalized quote files.
-# Business rule: Every provider stores its parsed quotes under the same root so
-# downstream consumers read one layout for all providers.
+# Business rule: Every provider stores one replaceable parsed quote file under
+# the quotes root so downstream consumers read one layout for all providers.
 # Format: Single lowercase path segment.
 QUOTES_DIR_NAME = "quotes"
 
@@ -63,11 +63,10 @@ def raw_capture_path(
     Returns
     -------
     Path
-        Path of the raw capture, including its day directory.
+        Single raw capture path for the provider.
     """
-    day = captured_at.date().isoformat()
-    timestamp = captured_at.strftime("%H%M%S-%f")[:-3]
-    return data_dir / RAW_DIR_NAME / provider / day / f"{timestamp}.{raw_suffix}"
+    del captured_at
+    return data_dir / RAW_DIR_NAME / f"{provider}.{raw_suffix}"
 
 
 def quote_file_path(
@@ -77,7 +76,7 @@ def quote_file_path(
     output_format: str,
 ) -> Path:
     """
-    Build the path one day of quotes is appended to.
+    Build the single quote file path for a provider.
 
     Parameters
     ----------
@@ -86,17 +85,17 @@ def quote_file_path(
     provider : str
         Provider slug owning the quotes.
     captured_at : datetime
-        Capture timestamp used for the file name.
+        Capture timestamp retained for storage API compatibility.
     output_format : str
         Supported quote output format.
 
     Returns
     -------
     Path
-        Path of the day's quote file for the provider.
+        Single quote file path for the provider.
     """
-    day = captured_at.date().isoformat()
-    return data_dir / QUOTES_DIR_NAME / provider / f"{day}.{output_format}"
+    del captured_at
+    return data_dir / QUOTES_DIR_NAME / f"{provider}.{output_format}"
 
 
 def save_raw_html(data_dir: Path, html: str, captured_at: datetime, *, provider: str) -> Path:
@@ -160,14 +159,14 @@ def append_quotes(
     provider: str,
 ) -> Path:
     """
-    Append normalized quotes to a provider quote file.
+    Replace a provider quote file with normalized quotes.
 
     Parameters
     ----------
     data_dir : Path
         Root directory for provider captures.
     quotes : list[Quote]
-        Quotes to append.
+        Quotes that replace the provider quote file.
     captured_at : datetime
         Capture timestamp used for the output file name.
     output_format : str
@@ -187,51 +186,48 @@ def append_quotes(
 
     Note
     ----
-    The file is append-only, so a capture never rewrites quotes an earlier run
-    already stored.
+    Each capture replaces the provider's single quote file.
     """
     path = quote_file_path(data_dir, provider, captured_at, output_format)
     path.parent.mkdir(parents=True, exist_ok=True)
     records = [quote.to_dict() for quote in quotes]
     if output_format == FORMAT_JSONL:
-        _append_jsonl(path, records)
+        _write_jsonl(path, records)
     elif output_format == FORMAT_CSV:
-        _append_csv(path, records)
+        _write_csv(path, records)
     else:
         raise ValueError(f"Unsupported output format: {output_format}")
     return path
 
 
-def _append_jsonl(path: Path, records: list[dict]) -> None:
+def _write_jsonl(path: Path, records: list[dict]) -> None:
     """
-    Append one JSON object per line.
+    Replace a JSON Lines quote file.
 
     Parameters
     ----------
     path : Path
-        Quote file to append to.
+        Quote file to replace.
     records : list[dict]
         JSON-safe quote records.
     """
-    with path.open("a", encoding="utf-8", newline="\n") as handle:
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
         for record in records:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def _append_csv(path: Path, records: list[dict]) -> None:
+def _write_csv(path: Path, records: list[dict]) -> None:
     """
-    Append rows to a CSV quote file, writing the header once.
+    Replace a CSV quote file, writing its header and rows.
 
     Parameters
     ----------
     path : Path
-        Quote file to append to.
+        Quote file to replace.
     records : list[dict]
         JSON-safe quote records, used for the header on a new file.
     """
-    write_header = not path.exists() or path.stat().st_size == 0
-    with path.open("a", encoding="utf-8", newline="") as handle:
+    with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(records[0]))
-        if write_header:
-            writer.writeheader()
+        writer.writeheader()
         writer.writerows(records)

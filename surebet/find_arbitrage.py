@@ -58,10 +58,22 @@ def quote_files(data_dir: Path) -> list[Path]:
     quotes_dir = data_dir / "quotes"
     if not quotes_dir.is_dir():
         return []
-    return sorted(
-        (*quotes_dir.rglob("*.jsonl"), *quotes_dir.rglob("*.csv")),
+    single_files = sorted(
+        (*quotes_dir.glob("*.jsonl"), *quotes_dir.glob("*.csv")),
         key=lambda path: str(path),
     )
+    covered_providers = {path.stem for path in single_files}
+    legacy_files = []
+    for path in (*quotes_dir.rglob("*.jsonl"), *quotes_dir.rglob("*.csv")):
+        if path in single_files:
+            continue
+        try:
+            provider = path.relative_to(quotes_dir).parts[0]
+        except (ValueError, IndexError):
+            continue
+        if provider not in covered_providers:
+            legacy_files.append(path)
+    return sorted((*single_files, *legacy_files), key=lambda path: str(path))
 
 
 def read_jsonl(path: Path) -> Iterable[dict]:

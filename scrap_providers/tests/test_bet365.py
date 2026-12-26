@@ -13,6 +13,7 @@ from scrap_providers.providers.bet365.parser import MARKET_1X2, parse_homepage_m
 from scrap_providers.providers.bet365.storage import append_quotes
 from scrap_providers.common_functions.constants import FORMAT_CSV, FORMAT_JSONL
 from scrap_providers.common_functions.models import Quote
+from scrap_providers.common_functions.storage import quote_file_path, raw_capture_path
 
 # What: Captured Bet365 HTML fixture path.
 # Use case: Parser and storage tests exercise the same representative capture.
@@ -76,21 +77,28 @@ class Bet365ParserTests(unittest.TestCase):
 
 
 class Bet365StorageTests(unittest.TestCase):
-    def test_appends_jsonl_and_csv(self) -> None:
+    def test_uses_single_provider_files_without_date_directories(self) -> None:
+        data_dir = Path("unused")
+        raw_path = raw_capture_path(data_dir, "bet365", CAPTURED_AT)
+        quote_path = quote_file_path(data_dir, "bet365", CAPTURED_AT, FORMAT_JSONL)
+        self.assertEqual(raw_path, data_dir / "raw" / "bet365.html")
+        self.assertEqual(quote_path, data_dir / "quotes" / "bet365.jsonl")
+
+    def test_replaces_jsonl_and_csv(self) -> None:
         quotes = parse_fixture()
         with TemporaryDirectory() as temp_dir:
             data_dir = Path(temp_dir)
             jsonl_path = append_quotes(data_dir, quotes, CAPTURED_AT, FORMAT_JSONL)
             append_quotes(data_dir, quotes[:1], CAPTURED_AT, FORMAT_JSONL)
             lines = jsonl_path.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 7)
+            self.assertEqual(len(lines), 1)
             self.assertEqual(json.loads(lines[0])["selection"], "home")
 
             csv_path = append_quotes(data_dir, quotes, CAPTURED_AT, FORMAT_CSV)
             append_quotes(data_dir, quotes[:1], CAPTURED_AT, FORMAT_CSV)
             with csv_path.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.DictReader(handle))
-            self.assertEqual(len(rows), 7)
+            self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["odds_decimal"], "2.62")
 
 

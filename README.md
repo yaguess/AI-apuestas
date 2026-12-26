@@ -51,6 +51,15 @@ From the repository root, using the project virtual environment:
 & .\.venv\Scripts\python.exe -m unittest discover -s scrap_providers\tests -v
 ```
 
+Provider captures all run concurrently by default (the worker count equals the
+number of discovered providers). Use `--parallel N` to set a lower limit. The
+arbitrage scan starts after every provider capture has finished.
+
+When run interactively without stage flags, `run_all.py` asks whether to rerun
+providers and calculate arbitrage, or to run only the arbitrage calculator.
+Use `--skip-captures` for calculator-only runs and `--skip-arbitrage` for
+provider-only runs in scripts or other non-interactive sessions.
+
 ## Not tracked
 
 Scraped runtime artifacts live under `scrap_providers/data/` and are git-ignored
