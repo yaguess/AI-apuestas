@@ -7,6 +7,7 @@ Public API (from ``surebet.calc``):
 - :func:`is_arbitrage`
 - :func:`arbitrage_roi`
 - :func:`size_stake`
+- :func:`rounded_stakes`
 - :func:`value_over_time`
 - :func:`evaluate_financial`
 - :func:`annualized_effective`

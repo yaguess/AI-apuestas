@@ -13,7 +13,7 @@ Every function is pure and uses ``Decimal``. No I/O.
 from __future__ import annotations
 
 from decimal import Decimal, getcontext
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from .models import FinancialResult, Leg, StakedLeg
 
@@ -22,6 +22,7 @@ getcontext().prec = 28
 _ONE = Decimal(1)
 _ZERO = Decimal(0)
 _CENT = Decimal("0.01")
+_STAKE_STEP = Decimal("0.1")
 _DAYS_PER_YEAR = Decimal(365)
 
 
@@ -118,6 +119,28 @@ def size_stake(legs: Sequence[Leg], total_stake: Decimal) -> tuple[StakedLeg, ..
             )
         )
     return tuple(staked)
+
+
+def rounded_stakes(
+    odds: Mapping[str, Decimal], total_stake: Decimal
+) -> tuple[dict[str, Decimal], Decimal]:
+    """Split ``total_stake`` into stakes with at most one decimal.
+
+    Returns the stake per selection and the guaranteed payout, i.e. the payout
+    of the worst outcome. Stakes always add up to ``total_stake``: it is handed
+    out in steps of 0.1, each to the outcome paying least so far, which gives
+    the highest guaranteed payout. Rounding the exact stakes would not.
+    """
+    if total_stake <= _ZERO or total_stake % _STAKE_STEP != _ZERO:
+        raise ValueError(f"Total stake must be a positive multiple of 0.1, got {total_stake}")
+    if not odds:
+        raise ValueError("At least one selection is required to size a stake")
+
+    stakes = dict.fromkeys(odds, _ZERO)
+    for _ in range(int(total_stake / _STAKE_STEP)):
+        worst = min(odds, key=lambda selection: stakes[selection] * odds[selection])
+        stakes[worst] += _STAKE_STEP
+    return stakes, min(stakes[selection] * odds[selection] for selection in odds)
 
 
 # --------------------------------------------------------------------------

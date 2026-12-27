@@ -28,6 +28,8 @@ htmlcov/
 scrap_providers/data/raw/
 scrap_providers/data/quotes/
 scrap_providers/data/exports/
+scrap_providers/data/opportunity_tracking.json
+scrap_providers/data/run.lock
 
 # ---- Editor / OS noise ----
 .vscode/*
@@ -41,5 +43,6 @@ desktop.ini
 # ---- Secrets ----
 .env
 .env.*
+!.env.example
 *.pem
 *.key

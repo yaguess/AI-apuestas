@@ -7,12 +7,14 @@ app's own data requests, one per route, and records the event payloads the app
 receives: no request parameters are invented, they are the ones the app sends
 for the route itself.
 
-Every sport coupon the platform publishes is reachable the same way: the sport
-menu lists the sport routes, and each sport coupon carries the pre-match events
-it prices together with every market the provider prices for them. Routes are
-captured in menu order, and a route that answers with nothing is skipped so the
-rest of the coupon is still recorded. The capture keeps to that one request per
-sport, because the endpoint rejects a burst of requests from the same client.
+Every coupon the platform publishes is reachable the same way: the sport menu
+lists the sport routes and, below each sport, its competition routes. A sport
+coupon only features a handful of events, so the capture also visits every
+competition that prices matches, whose coupon lists all of its pre-match events.
+Routes are captured in menu order, and a route that answers with nothing is
+skipped so the rest of the coupon is still recorded. Requests stay sequential
+and spaced out, because the endpoint rejects a burst of requests from the same
+client, and the walk stops once the endpoint keeps refusing.
 
 Capturing stops at the JSON checkpoint: the merged payload is written verbatim
 and parsing, plus storage, are a later step that reads the file this module
@@ -53,6 +55,24 @@ DATA_TREE_URL = "https://ws.olybet.es/component/datatree"
 # Format: Absolute path fragment.
 SPORT_ROUTE_PREFIX = "/es/deporte/"
 
+# What: Route prefix of a competition coupon.
+# Business rule: The sport menu nests competitions through this prefix, and a
+# competition coupon lists every event a sport coupon only samples.
+# Format: Absolute path fragment.
+COMPETITION_ROUTE_PREFIX = "/es/competicion/"
+
+# What: Sport ids whose competitions never price a two-participant result.
+# Business rule: Boosted prices, motorsport, cycling, golf, biathlon, and alpine
+# skiing only sell outrights, so their competitions are not requested.
+# Format: Frozenset of integer provider sport ids.
+OUTRIGHT_SPORT_IDS = frozenset({16, 18, 19, 22, 63, 71})
+
+# What: Smallest number of bets a competition must price to be visited.
+# Business rule: A competition pricing a single bet only sells its outright
+# winner, so requesting it would spend a throttled request on no match.
+# Units: Count of priced bets.
+MIN_COMPETITION_BETS = 2
+
 # What: Component holding the sport menu of the application shell.
 # Business rule: Every route carries the shell, so the sport routes are read
 # from it rather than from rendered markup.
@@ -64,6 +84,12 @@ SPORT_MENU_COMPONENT = "menu_sport"
 # markets of every event it lists.
 # Format: Lowercase component key.
 FEATURED_COMPONENT = "sport_page_featured"
+
+# What: Component holding every pre-match event of a competition page.
+# Business rule: This is the competition's whole coupon, and it carries the
+# markets of every event it lists.
+# Format: Lowercase component key.
+COMPETITION_COMPONENT = "prematch_event_list"
 
 # What: Capture key holding the component payloads, grouped by route.
 # Business rule: The parser reads this key, and grouping by route preserves the
@@ -142,6 +168,12 @@ REQUEST_ATTEMPTS = 2
 # Business rule: The throttling window closes shortly after the rejection.
 # Units: Milliseconds.
 RETRY_SETTLE_MS = 1_500
+
+# What: Consecutive refused routes that end the walk.
+# Business rule: A run of refusals means the endpoint is blocking the client, so
+# the capture stops and keeps what it has instead of insisting.
+# Units: Count of consecutive routes.
+REFUSED_ROUTES_LIMIT = 5
 
 
 class OlybetScrapeError(OlybetError):
@@ -256,7 +288,7 @@ def _capture_pages(context: BrowserContext, url: str, timeout_ms: int) -> str:
         entry = _request_document(page, _url_key(url))
         if entry is None:
             raise OlybetScrapeError(f"Could not read the OlyBet data tree for {url}")
-        pages = _coupon_pages(page, _sport_keys(entry))
+        pages = _coupon_pages(page, _coupon_routes(entry))
     finally:
         page.close()
     if not pages:
@@ -289,16 +321,38 @@ def _open_entry(page: Page, url: str, timeout_ms: int) -> None:
     page.wait_for_timeout(LANDING_SETTLE_MS)
 
 
-def _coupon_pages(page: Page, sport_keys: list[str]) -> dict[str, dict[str, Any]]:
+def _coupon_routes(entry: dict[str, Any]) -> list[tuple[str, str]]:
     """
-    Capture every sport coupon the application's own menu lists.
+    List every coupon route the application's own menu publishes.
+
+    Parameters
+    ----------
+    entry : dict[str, Any]
+        Component document of the entry route.
+
+    Returns
+    -------
+    list[tuple[str, str]]
+        Route and the component holding its events, sports before competitions.
+    """
+    sports = [(key, FEATURED_COMPONENT) for key in _sport_keys(entry)]
+    competitions = [(key, COMPETITION_COMPONENT) for key in _competition_keys(entry)]
+    return sports + competitions
+
+
+def _coupon_pages(
+    page: Page,
+    routes: list[tuple[str, str]],
+) -> dict[str, dict[str, Any]]:
+    """
+    Capture every coupon the application's own menu lists.
 
     Parameters
     ----------
     page : Page
         Page the capture drives.
-    sport_keys : list[str]
-        Sport routes discovered from the application's sport menu.
+    routes : list[tuple[str, str]]
+        Coupon routes, each with the component holding its events.
 
     Returns
     -------
@@ -307,14 +361,21 @@ def _coupon_pages(page: Page, sport_keys: list[str]) -> dict[str, dict[str, Any]
 
     Note
     ----
-    A sport can be unavailable or price nothing at all; such a coupon is skipped
-    so the remaining sports are still captured.
+    A coupon can be unavailable or price nothing at all; it is skipped so the
+    remaining coupons are still captured, unless the endpoint refuses several in
+    a row.
     """
     pages: dict[str, dict[str, Any]] = {}
-    for sport_key in sport_keys:
-        document = _request_document(page, sport_key)
+    refused = 0
+    for route, component_key in routes:
+        document = _request_document(page, route)
         if document is not None:
-            pages.update(_page_payload(document, FEATURED_COMPONENT))
+            refused = 0
+            pages.update(_page_payload(document, component_key))
+            continue
+        refused += 1
+        if refused >= REFUSED_ROUTES_LIMIT:
+            break
     return pages
 
 
@@ -486,6 +547,75 @@ def _sport_keys(document: dict[str, Any]) -> list[str]:
         if url.startswith(SPORT_ROUTE_PREFIX) and url not in keys:
             keys.append(url)
     return keys
+
+
+def _competition_keys(document: dict[str, Any]) -> list[str]:
+    """
+    Read the competition routes nested below the menu's sports.
+
+    Parameters
+    ----------
+    document : dict[str, Any]
+        Component document of the entry route.
+
+    Returns
+    -------
+    list[str]
+        Routes of the competitions pricing matches, in menu order, without
+        duplicates.
+    """
+    payload = _find_component(document, SPORT_MENU_COMPONENT) or {}
+    sports = [
+        sport
+        for sport in payload.get("menu") or []
+        if sport.get("id") not in OUTRIGHT_SPORT_IDS
+    ]
+    routes = [
+        (item, _clean_url(item.get("url")))
+        for item in _nested_items(sports)
+    ]
+    return list(dict.fromkeys(url for item, url in routes if _prices_matches(item, url)))
+
+
+def _prices_matches(item: dict[str, Any], url: str) -> bool:
+    """
+    Report whether a menu entry is a competition worth requesting.
+
+    Parameters
+    ----------
+    item : dict[str, Any]
+        Menu entry as the application publishes it.
+    url : str
+        Bare route of the entry.
+
+    Returns
+    -------
+    bool
+        True when the entry is a competition pricing more than an outright.
+    """
+    return (
+        url.startswith(COMPETITION_ROUTE_PREFIX)
+        and (item.get("nb_bets") or 0) >= MIN_COMPETITION_BETS
+    )
+
+
+def _nested_items(menu: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """
+    Walk menu entries at every depth.
+
+    Parameters
+    ----------
+    menu : list[dict[str, Any]]
+        Menu entries as the application publishes them.
+
+    Returns
+    -------
+    Iterator[dict[str, Any]]
+        Every entry, parents before their children.
+    """
+    for entry in menu:
+        yield entry
+        yield from _nested_items(entry.get("menu") or [])
 
 
 def _menu_items(menu: list[dict[str, Any]]) -> list[dict[str, Any]]:

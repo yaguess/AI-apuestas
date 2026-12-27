@@ -254,6 +254,7 @@ RESULT_MARKET_TOKENS = frozenset(
     {
         "|Ganador del partido|",
         "|Match Betting|",
+        "|Match Betting (2-Way)|",
         "|Money Line|",
         "|Bout Betting|",
     }
@@ -289,6 +290,7 @@ SPORT_BY_ID = {
     "OB_SP27": "basketball",
     "OB_SP30": "volleyball",
     "OB_SP37": "australian_football",
+    "OB_SP45": "futsal",
     "OB_SP56": "table_tennis",
     "OB_SP87": "esports",
 }

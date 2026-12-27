@@ -6,10 +6,28 @@ Run every provider and scan the resulting quotes for arbitrage opportunities.
 from __future__ import annotations
 
 import argparse
+import json
+import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
+
+from scrap_providers.common_functions.run_lock import RunInProgressError, run_lock
+from scrap_providers.common_functions.telegram import (
+    TelegramError,
+    load_config,
+    send_blocks,
+)
+from surebet.alert_message import build_run_summary
+from surebet.opportunity_tracking import (
+    close_active,
+    opportunity_id,
+    update_tracking,
+)
 
 
 _ROOT = Path(__file__).resolve().parent
@@ -35,7 +53,7 @@ def provider_names() -> list[str]:
     )
 
 
-def run_provider(provider: str, timeout: int) -> tuple[str, int, str]:
+def run_provider(provider: str) -> tuple[str, int, str]:
     """
     Run one provider module and return its exit status.
 
@@ -43,8 +61,6 @@ def run_provider(provider: str, timeout: int) -> tuple[str, int, str]:
     ----------
     provider : str
         Provider package name.
-    timeout : int
-        Maximum runtime in seconds.
 
     Returns
     -------
@@ -53,18 +69,14 @@ def run_provider(provider: str, timeout: int) -> tuple[str, int, str]:
     """
     command = [str(_PYTHON), "-m", f"scrap_providers.providers.{provider}"]
     print(f"[{provider}] starting live capture", flush=True)
-    try:
-        result = subprocess.run(
-            command,
-            cwd=_ROOT,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return provider, 124, "Timed out"
+    result = subprocess.run(
+        command,
+        cwd=_ROOT,
+    )
     return provider, result.returncode, ""
 
 
-def run_providers(providers: list[str], parallel: int, timeout: int) -> dict[str, tuple[int, str]]:
+def run_providers(providers: list[str], parallel: int) -> dict[str, tuple[int, str]]:
     """
     Run provider captures with bounded parallelism.
 
@@ -74,8 +86,6 @@ def run_providers(providers: list[str], parallel: int, timeout: int) -> dict[str
         Provider package names.
     parallel : int
         Maximum provider captures running concurrently.
-    timeout : int
-        Maximum runtime per provider in seconds.
 
     Returns
     -------
@@ -85,7 +95,7 @@ def run_providers(providers: list[str], parallel: int, timeout: int) -> dict[str
     results: dict[str, tuple[int, str]] = {}
     with ThreadPoolExecutor(max_workers=parallel) as executor:
         futures = {
-            executor.submit(run_provider, provider, timeout): provider
+            executor.submit(run_provider, provider): provider
             for provider in providers
         }
         for future in as_completed(futures):
@@ -138,6 +148,129 @@ def run_arbitrage(data_dir: Path) -> int:
     ).returncode
 
 
+def scan_arbitrage(data_dir: Path) -> list[dict]:
+    """
+    Run the arbitrage scanner and return JSON opportunities.
+
+    Parameters
+    ----------
+    data_dir : Path
+        Quote and raw capture root.
+
+    Returns
+    -------
+    list[dict]
+        JSON-safe opportunity records.
+    """
+    result = subprocess.run(
+        [
+            str(_PYTHON),
+            "-m",
+            "surebet.find_arbitrage",
+            "--data-dir",
+            str(data_dir),
+            "--json",
+        ],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def filtered_candidates(opportunities: list[dict]) -> list[dict]:
+    """
+    Select opportunities whose gross ROI is between zero and eight percent.
+
+    Parameters
+    ----------
+    opportunities : list[dict]
+        JSON-safe opportunity records.
+
+    Returns
+    -------
+    list[dict]
+        Filtered opportunity records.
+    """
+    return [
+        opportunity
+        for opportunity in opportunities
+        if Decimal("0") <= Decimal(opportunity["gross_roi"]) <= Decimal("0.08")
+    ]
+
+
+def opportunity_providers(opportunities: list[dict], available: set[str]) -> list[str]:
+    """
+    Find provider modules involved in one or more opportunities.
+
+    Parameters
+    ----------
+    opportunities : list[dict]
+        JSON-safe opportunity records.
+    available : set[str]
+        Discovered provider package names.
+
+    Returns
+    -------
+    list[str]
+        Provider modules that should be recaptured.
+    """
+    providers = {
+        provider
+        for opportunity in opportunities
+        for _, provider in opportunity["best"].values()
+        if provider in available
+    }
+    return sorted(providers)
+
+
+def monitor_opportunities(
+    data_dir: Path,
+    tracking_file: Path,
+    interval_seconds: float,
+    available: set[str],
+    initial: list[dict],
+) -> None:
+    """
+    Recapture involved providers and track selected opportunities until closure.
+
+    Parameters
+    ----------
+    data_dir : Path
+        Quote and raw capture root.
+    tracking_file : Path
+        Tracking JSON file.
+    interval_seconds : float
+        Delay between monitoring cycles in seconds.
+    available : set[str]
+        Discovered provider package names.
+    initial : list[dict]
+        Initially selected opportunities.
+    """
+    update_tracking(tracking_file, initial)
+    active_ids = {opportunity_id(item) for item in initial}
+    print(
+        f"Monitoring {len(active_ids)} filtered opportunity/ies "
+        f"every {interval_seconds:g} seconds."
+    )
+    try:
+        while active_ids:
+            providers = opportunity_providers(initial, available)
+            if not providers:
+                break
+            print("Recapturing involved providers: " + ", ".join(providers))
+            run_capture_stage(providers, len(providers))
+            observed = filtered_candidates(scan_arbitrage(data_dir))
+            observed = [item for item in observed if opportunity_id(item) in active_ids]
+            state = update_tracking(tracking_file, observed, allowed_ids=active_ids)
+            active_ids = set(state["active"])
+            time.sleep(interval_seconds)
+    except KeyboardInterrupt:
+        close_active(tracking_file)
+        print("\nMonitoring stopped; active opportunities were closed.")
+
+
 def select_run_mode() -> tuple[bool, bool]:
     """
     Ask whether to rerun providers or run only the arbitrage calculator.
@@ -185,7 +318,7 @@ def resolve_parallel(args: argparse.Namespace, provider_count: int) -> int | Non
     return parallel
 
 
-def run_capture_stage(providers: list[str], parallel: int, timeout: int) -> None:
+def run_capture_stage(providers: list[str], parallel: int) -> list[str]:
     """
     Run provider captures and report failures.
 
@@ -195,15 +328,80 @@ def run_capture_stage(providers: list[str], parallel: int, timeout: int) -> None
         Provider package names.
     parallel : int
         Maximum provider captures running concurrently.
-    timeout : int
-        Maximum runtime per provider in seconds.
+
+    Returns
+    -------
+    list[str]
+        Alphabetically sorted providers whose capture failed.
     """
     print(f"Running {len(providers)} providers with parallelism={parallel}")
     print("Live provider captures remain enabled; Chromium will be launched by providers.")
-    results = run_providers(providers, parallel, timeout)
-    failed = [name for name, (code, _) in results.items() if code != 0]
+    results = run_providers(providers, parallel)
+    failed = sorted(name for name, (code, _) in results.items() if code != 0)
     if failed:
-        print("Provider failures/timeouts: " + ", ".join(sorted(failed)))
+        print("Provider failures/timeouts: " + ", ".join(failed))
+    return failed
+
+
+def notify_run(opportunities: list[dict], failed: list[str]) -> None:
+    """
+    Send the finished run's summary to Telegram.
+
+    Parameters
+    ----------
+    opportunities : list[dict]
+        JSON-safe opportunity records.
+    failed : list[str]
+        Providers whose capture failed in this run.
+
+    Note
+    ----
+    A notification failure is printed but never fails the run itself.
+    """
+    try:
+        send_blocks(
+            load_config(),
+            build_run_summary(opportunities, failed, datetime.now().astimezone()),
+        )
+        print("Telegram message sent.")
+    except TelegramError as error:
+        print(f"Telegram message not sent: {error}", file=sys.stderr)
+
+
+def clear_capture_directory(directory: Path) -> None:
+    """
+    Delete every file and subdirectory inside one capture directory.
+
+    Parameters
+    ----------
+    directory : Path
+        Raw or quote capture directory to empty.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    for entry in directory.iterdir():
+        if entry.is_symlink() or entry.is_file():
+            entry.unlink()
+        elif entry.is_dir():
+            shutil.rmtree(entry)
+
+
+def clear_capture_data(data_dir: Path) -> None:
+    """
+    Empty the provider raw and quote capture directories.
+
+    Parameters
+    ----------
+    data_dir : Path
+        Capture root containing raw and quotes directories.
+
+    """
+    resolved_data_dir = data_dir.resolve()
+    for directory_name in ("raw", "quotes"):
+        directory = (resolved_data_dir / directory_name).resolve()
+        if directory.parent != resolved_data_dir:
+            continue
+        clear_capture_directory(directory)
+    print("Cleared raw and quotes capture directories.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -224,10 +422,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Maximum provider captures running concurrently; default is all providers.",
     )
-    parser.add_argument("--timeout", type=int, default=240)
     parser.add_argument("--data-dir", type=Path, default=_ROOT / "scrap_providers" / "data")
     parser.add_argument("--skip-captures", action="store_true")
     parser.add_argument("--skip-arbitrage", action="store_true")
+    parser.add_argument(
+        "--no-telegram",
+        action="store_true",
+        help="Do not send the run summary to Telegram.",
+    )
+    parser.add_argument(
+        "--monitor",
+        action="store_true",
+        help="After the initial scan, monitor 0-8%% opportunities until they disappear.",
+    )
+    parser.add_argument(
+        "--monitor-interval",
+        type=float,
+        default=60.0,
+        help="Seconds between monitoring recaptures; default is 60.",
+    )
+    parser.add_argument(
+        "--tracking-file",
+        type=Path,
+        default=_ROOT / "scrap_providers" / "data" / "opportunity_tracking.json",
+    )
     return parser
 
 
@@ -257,10 +475,30 @@ def run_requested_stages(
     skip_arbitrage = args.skip_arbitrage
     if not skip_captures and not skip_arbitrage:
         skip_captures, skip_arbitrage = select_run_mode()
+    failed: list[str] = []
     if not skip_captures:
-        run_capture_stage(providers, parallel, args.timeout)
+        clear_capture_data(args.data_dir)
+        failed = run_capture_stage(providers, parallel)
     if not skip_arbitrage:
-        return run_arbitrage(args.data_dir)
+        status = run_arbitrage(args.data_dir)
+        if status != 0:
+            return status
+        candidates = filtered_candidates(scan_arbitrage(args.data_dir))
+        update_tracking(args.tracking_file, candidates)
+        if not args.no_telegram:
+            notify_run(candidates, failed)
+        if args.monitor:
+            if candidates:
+                monitor_opportunities(
+                    args.data_dir,
+                    args.tracking_file,
+                    args.monitor_interval,
+                    set(providers),
+                    candidates,
+                )
+            else:
+                print("No opportunities in the 0-8% gross-ROI range to monitor.")
+        return status
     return 0
 
 
@@ -274,15 +512,19 @@ def main() -> int:
         Zero when the requested stages complete, otherwise a non-zero status.
     """
     args = build_parser().parse_args()
-    if args.timeout < 1:
-        print("--timeout must be at least 1", file=sys.stderr)
+    if args.monitor_interval <= 0:
+        print("--monitor-interval must be greater than 0", file=sys.stderr)
         return 2
-
     providers = provider_names()
     parallel = resolve_parallel(args, len(providers))
     if parallel is None:
         return 2
-    return run_requested_stages(args, providers, parallel)
+    try:
+        with run_lock(args.data_dir):
+            return run_requested_stages(args, providers, parallel)
+    except RunInProgressError as error:
+        print(error, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -61,14 +61,21 @@ RESULT_MARKET_TYPES = frozenset({"1x2", "moneyline"})
 # Business rule: The provider prices several winner markets per event (half,
 # overtime, series, handicap, draw no bet), so only the plain match-winner
 # questions qualify: the regulation winner, the winner a sport can only settle
-# after overtime, the fight result, and cricket's three-way winner. A super
-# series, a half, or a line states a different settlement and never qualifies.
+# after overtime, extra innings, or penalties, the fight result, and cricket's
+# three-way winner. A fight winner is the one market accepted although a draw
+# voids it, because that is how a two-way fight is settled and martial arts sell
+# no other result. A super series, a half, or a line states a different
+# settlement and never qualifies.
 # Format: Frozenset of exact Spanish question labels.
 RESULT_MARKET_LABELS = frozenset(
     {
-        "Â¿QuiÃ©n ganarÃ¡ el partido?",
-        "Â¿QuiÃ©n ganarÃ¡ el partido? (PrÃ³rroga incluida)",
+        "¿Quién ganará el partido?",
+        "¿Quién ganará el partido? (Prórroga incluida)",
+        "¿Quién ganará el partido? (extra inning incluido)",
+        "Resultado del partido",
+        "Ganador (incl. prórroga y penaltis)",
         "Resultado del combate",
+        "Ganador del combate (Empate anula apuesta)",
         "Ganador del partido (3 opciones)",
     }
 )
@@ -120,7 +127,7 @@ SPORT_BY_ID = {
 # Business rule: The kickoff label is presented to Spanish-speaking users, and
 # ``weekday`` numbers Monday as zero.
 # Format: Tuple of three-letter abbreviations.
-WEEKDAY_LABELS = ("lun", "mar", "miÃ©", "jue", "vie", "sÃ¡b", "dom")
+WEEKDAY_LABELS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
 
 # What: Spanish month abbreviations indexed by ``datetime.month - 1``.
 # Business rule: The kickoff label is presented to Spanish-speaking users.

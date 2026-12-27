@@ -42,7 +42,7 @@ def capture_bwin(args: argparse.Namespace) -> tuple[Path, str]:
         headless=not args.headed,
         timeout_ms=args.timeout_ms,
         url=args.url,
-        sports_only=args.sports_only,
+        with_competitions=args.with_competitions,
     )
 
 

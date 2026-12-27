@@ -6,6 +6,10 @@ provider's own GraphQL endpoint. The capture therefore drives the rendered
 page and records the documents the app itself requests, rather than composing
 requests.
 
+The sports are read from the app's own sport menu, and each sport page links the
+coupons and competitions it is split into. A sport page prices only some of its
+events, or none at all, so those linked pages are visited as well.
+
 A coupon opens on the market the provider recommends, which for football is a
 result variant carrying a two-goal advantage rather than the plain result, so
 the capture asks the coupon's own market switcher for a plain result market
@@ -17,16 +21,20 @@ that reads the file this module returns.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator, NamedTuple
+from urllib.parse import unquote
 
 from playwright.sync_api import BrowserContext, Locator, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import skip_heavy_resources
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import BetfairError
+from .parser import RESULT_MARKET_TYPES
 from .storage import save_raw_json
 
 # What: Origin every Betfair coupon route is built from.
@@ -39,26 +47,52 @@ BASE_URL = "https://www.betfair.es"
 # Business rule: Football is the provider's largest coupon and the default
 # navigation target of a capture.
 # Format: Absolute path below the origin.
-FOOTBALL_PATH = "/sport/football"
+FOOTBALL_PATH = "/apuestas/f%C3%BAtbol/s-1"
 
-# What: Sport coupons visited by one capture, in visit order.
-# Business rule: The provider publishes each sport on its own coupon route, and
-# every route listed here was verified to publish priced result markets; sports
-# whose coupons carry no priced result are deliberately absent.
-# Format: Tuple of absolute paths below the origin.
-COUPON_PATHS = (
-    FOOTBALL_PATH,
-    "/sport/badminton",
-    "/sport/futsal",
-    "/sport/esports",
-    "/sport/basketball",
-    "/sport/tennis",
-    "/sport/rugby-union",
-    "/sport/cricket",
-    "/sport/boxing",
-    "/sport/american-football",
-    "/sport/volleyball",
-    "/sport/table-tennis",
+# What: Base every link of the app is relative to.
+# Business rule: The app publishes its links relative to this base rather than
+# to the page they appear on.
+# Format: Absolute HTTPS URL with a trailing slash.
+LINK_BASE_URL = f"{BASE_URL}/apuestas/"
+
+# What: Pattern of a sport link of the app's menu.
+# Business rule: The menu is the only source of sport routes, so a sport the
+# provider adds is captured without a code change.
+# Format: Regular expression whose groups are the sport slug and provider id.
+SPORT_LINK_PATTERN = re.compile(r"^(?P<sport>[^/:]+)/s-(?P<sport_id>\d+)$")
+
+# What: Pattern of a competition link.
+# Business rule: Pages also promote competitions of other sports, so the link
+# must be matched together with the sport it belongs to.
+# Format: Regular expression whose first group is the sport slug.
+COMPETITION_LINK_PATTERN = re.compile(r"^(?P<sport>[^/:]+)/[^/]+/c-\d+$")
+
+# What: Pattern of a coupon link.
+# Business rule: A coupon such as today's matches spans several competitions and
+# names the provider id of its sport.
+# Format: Regular expression whose first group is the provider sport id.
+COUPON_LINK_PATTERN = re.compile(r"^cuotas/[^/]+/cpn-[^/?]+/s/(?P<sport_id>\d+)(?:\?|$)")
+
+# What: Provider sport ids that never price a two-participant result.
+# Business rule: Racing, golf, motorsport, cycling, politics, and specials only
+# sell outrights, so their pages hold no quote.
+# Format: Frozenset of provider sport ids as they appear in the links.
+OUTRIGHT_SPORT_IDS = frozenset({"3", "7", "8", "10", "11", "4339", "2378961"})
+
+# What: Greatest number of linked pages visited for one sport.
+# Business rule: Football links dozens of minor competitions, and the bound keeps
+# one sport from using up the time of the others. Coupons come first because
+# each one spans several competitions.
+# Units: Count of pages.
+MAX_PAGES_PER_SPORT = 15
+
+# What: Script reading every link the open page renders.
+# Business rule: Sport, coupon, and competition routes are discovered rather than
+# assumed.
+# Format: JavaScript expression evaluated in the page.
+PAGE_LINKS_SCRIPT = (
+    "() => [...new Set([...document.querySelectorAll('a[href]')]"
+    ".map(node => node.getAttribute('href')))]"
 )
 
 # What: Betfair's public pre-match football coupon.
@@ -121,17 +155,32 @@ RESULT_OPTION_SELECTORS = (
 # Format: Absolute path fragment.
 CARDS_PATH_MARKER = "bff-gql"
 
-# What: Settling time after a coupon page opens.
+# What: Longest wait for a page to publish its cards.
 # Business rule: The app renders its shell first and requests its cards after,
-# so the capture waits before it touches the page.
+# which takes many seconds on a busy computer.
 # Units: Milliseconds.
-PAGE_SETTLE_MS = 12_000
+PAGE_WAIT_MS = 25_000
 
-# What: Settling time after the market switcher is answered.
-# Business rule: Changing the market makes the app re-request every visible
-# card, so the capture waits once rather than polling.
+# What: Interval between checks that a page is still publishing cards.
+# Business rule: Cards arrive in batches, so the page is polled until they stop.
 # Units: Milliseconds.
-COUPON_SETTLE_MS = 12_000
+CARD_POLL_MS = 700
+
+# What: Number of polls without a new response that end a wait for cards.
+# Business rule: Batches arrive a few seconds apart, so several quiet polls are
+# needed before a page can be called finished.
+# Units: Count of consecutive polls.
+QUIET_POLLS = 5
+
+# What: Distance scrolled down a page per step.
+# Business rule: The app only requests the cards that come into view.
+# Units: CSS pixels.
+SCROLL_STEP_PX = 3_500
+
+# What: Greatest number of scroll steps used on one page.
+# Business rule: Bounds a page that keeps growing.
+# Units: Count of steps.
+SCROLL_STEPS = 12
 
 # What: Settling time around a switcher interaction.
 # Business rule: The switcher opens and its option reacts over a short
@@ -172,10 +221,21 @@ CARDS_KEY = "cards"
 # Format: GraphQL type name.
 EVENT_CARD_TYPE = "EventMarketCard"
 
-# What: Name of the response field holding the card documents of a request.
-# Business rule: Every coupon response publishes its cards under this field.
-# Format: Response field name.
-CARDS_FIELD = "Cards"
+
+class PageVisit(NamedTuple):
+    """
+    What one visited page published.
+
+    Parameters
+    ----------
+    cards : list[dict]
+        Merged card documents of the page.
+    links : list[str]
+        Links the page rendered.
+    """
+
+    cards: list[dict]
+    links: list[str]
 
 
 class BetfairScrapeError(BetfairError):
@@ -255,7 +315,8 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
                 viewport=COUPON_VIEWPORT,
                 **CAPTURE_CONTEXT_SETTINGS,
             )
-            coupons = _captured_coupons(context, _coupon_urls(url), timeout_ms)
+            skip_heavy_resources(context)
+            coupons = _captured_coupons(context, url, timeout_ms)
         finally:
             browser.close()
     if not coupons:
@@ -263,120 +324,277 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
     return json.dumps({COUPONS_KEY: coupons}, ensure_ascii=False)
 
 
-def _coupon_urls(url: str) -> list[str]:
+class _PageWalk:
     """
-    List the coupon URLs one capture visits.
-
-    Parameters
-    ----------
-    url : str
-        Coupon URL the caller asked for.
-
-    Returns
-    -------
-    list[str]
-        The requested URL followed by every other known coupon URL, in visit
-        order and without duplicates.
-    """
-    urls = [url]
-    urls.extend(f"{BASE_URL}{path}" for path in COUPON_PATHS)
-    return list(dict.fromkeys(urls))
-
-
-def _captured_coupons(
-    context: BrowserContext,
-    urls: list[str],
-    timeout_ms: int,
-) -> list[dict[str, Any]]:
-    """
-    Capture the cards every coupon URL publishes.
+    One live capture while the app's pages are walked.
 
     Parameters
     ----------
     context : BrowserContext
         Browser context the capture pages are created in.
-    urls : list[str]
-        Coupon URLs to visit.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+    """
+
+    def __init__(self, context: BrowserContext, timeout_ms: int) -> None:
+        self.context = context
+        self.timeout_ms = timeout_ms
+        self.visits: dict[str, PageVisit] = {}
+
+    def visit(self, url: str) -> PageVisit:
+        """
+        Capture a page, unless the walk already captured it.
+
+        Parameters
+        ----------
+        url : str
+            Page URL to open.
+
+        Returns
+        -------
+        PageVisit
+            Cards and links the page published.
+        """
+        if url not in self.visits:
+            self.visits[url] = _visit_page(self.context, url, self.timeout_ms)
+        return self.visits[url]
+
+    def visit_sport(self, link: str) -> None:
+        """
+        Capture a sport page and the coupons and competitions it links to.
+
+        Parameters
+        ----------
+        link : str
+            Menu link of the sport.
+        """
+        sport = self.visit(_absolute_url(link))
+        for page_link in _sport_pages(sport.links, link)[:MAX_PAGES_PER_SPORT]:
+            self.visit(_absolute_url(page_link))
+
+    def coupons(self) -> list[dict[str, Any]]:
+        """
+        List the pages that published a card.
+
+        Returns
+        -------
+        list[dict[str, Any]]
+            One entry per page, holding its URL and card documents.
+        """
+        return [
+            {COUPON_URL_KEY: url, CARDS_KEY: visit.cards}
+            for url, visit in self.visits.items()
+            if visit.cards
+        ]
+
+
+def _captured_coupons(
+    context: BrowserContext,
+    url: str,
+    timeout_ms: int,
+) -> list[dict[str, Any]]:
+    """
+    Capture the cards of every sport the app's menu offers.
+
+    Parameters
+    ----------
+    context : BrowserContext
+        Browser context the capture pages are created in.
+    url : str
+        Coupon URL the caller asked for, whose menu names the sports.
     timeout_ms : int
         Maximum wait in milliseconds for navigation and DOM operations.
 
     Returns
     -------
     list[dict[str, Any]]
-        One entry per coupon that published a card, holding the coupon URL and
-        its captured card documents.
-
-    Note
-    ----
-    A route can be unavailable, time out, or offer no priced card; that coupon
-    is skipped so the remaining sports are still captured.
+        One entry per page that published a card, holding the page URL and its
+        captured card documents.
     """
-    coupons: list[dict[str, Any]] = []
-    for coupon_url in urls:
-        try:
-            cards = _coupon_cards(context, coupon_url, timeout_ms)
-        except PlaywrightError:
-            continue
-        if cards:
-            coupons.append({COUPON_URL_KEY: coupon_url, CARDS_KEY: cards})
-    return coupons
+    walk = _PageWalk(context, timeout_ms)
+    for link in _sport_links(walk.visit(url).links):
+        walk.visit_sport(link)
+    return walk.coupons()
 
 
-def _coupon_cards(context: BrowserContext, url: str, timeout_ms: int) -> list[dict]:
+def _absolute_url(link: str) -> str:
     """
-    Capture the card documents one coupon publishes.
+    Resolve a link of the app into the page it names.
+
+    Parameters
+    ----------
+    link : str
+        Link as the app renders it.
+
+    Returns
+    -------
+    str
+        Absolute URL to open.
+    """
+    return f"{LINK_BASE_URL}{link}"
+
+
+def _sport_links(links: list[str]) -> list[str]:
+    """
+    Read the sport links of the app's menu.
+
+    Parameters
+    ----------
+    links : list[str]
+        Links a page rendered.
+
+    Returns
+    -------
+    list[str]
+        Links of the sports that can price a match, in menu order.
+    """
+    matches = (SPORT_LINK_PATTERN.match(link) for link in links)
+    return list(
+        dict.fromkeys(
+            match.string
+            for match in matches
+            if match and match.group("sport_id") not in OUTRIGHT_SPORT_IDS
+        )
+    )
+
+
+def _sport_pages(links: list[str], sport_link: str) -> list[str]:
+    """
+    Read the coupons and competitions a sport page links to.
+
+    Parameters
+    ----------
+    links : list[str]
+        Links the sport page rendered.
+    sport_link : str
+        Menu link of the sport itself.
+
+    Returns
+    -------
+    list[str]
+        Links belonging to the sport, coupons before competitions.
+    """
+    sport = SPORT_LINK_PATTERN.match(sport_link)
+    if sport is None:
+        return []
+    coupons = [
+        link
+        for link in links
+        if (match := COUPON_LINK_PATTERN.match(unquote(link)))
+        and match.group("sport_id") == sport.group("sport_id")
+    ]
+    competitions = [
+        link
+        for link in links
+        if (match := COMPETITION_LINK_PATTERN.match(link))
+        and match.group("sport") == sport.group("sport")
+    ]
+    return list(dict.fromkeys(coupons + competitions))
+
+
+def _visit_page(context: BrowserContext, url: str, timeout_ms: int) -> PageVisit:
+    """
+    Capture the cards and links one page publishes.
 
     Parameters
     ----------
     context : BrowserContext
         Browser context the capture page is created in.
     url : str
-        Coupon URL to open.
+        Page URL to open.
     timeout_ms : int
         Maximum wait in milliseconds for navigation and DOM operations.
 
     Returns
     -------
-    list[dict]
-        Captured card documents, or an empty list when the coupon requests no
-        card or returns a payload that cannot be read.
+    PageVisit
+        Captured cards and links, both possibly empty.
 
-    Raises
-    ------
-    playwright.sync_api.Error
-        If the coupon cannot be opened within the timeout.
+    Note
+    ----
+    A page can be unavailable or time out; whatever it published until then is
+    kept so the remaining pages are still captured.
     """
     page = context.new_page()
     held: list[str] = []
-    listener = _record_card_payload(held)
-    page.on("response", listener)
+    links: list[str] = []
+    page.on("response", _record_card_payload(held))
     try:
-        _visit_coupon(page, url, timeout_ms)
-        _request_result_market(page)
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        _await_cards(page, held)
+        links.extend(page.evaluate(PAGE_LINKS_SCRIPT))
+        _publish_every_card(page, held)
+    except PlaywrightError:
+        return PageVisit(cards=_merge_cards(held), links=links)
     finally:
-        page.remove_listener("response", listener)
         page.close()
-    return _merge_cards(held)
+    return PageVisit(cards=_merge_cards(held), links=links)
 
 
-def _visit_coupon(page: Page, url: str, timeout_ms: int) -> None:
+def _publish_every_card(page: Page, held: list[str]) -> None:
     """
-    Open a coupon and let its shell render.
+    Make a rendered page request the result card of every event it lists.
+
+    Parameters
+    ----------
+    page : Page
+        Page holding the rendered coupon.
+    held : list[str]
+        Mutable list the response listener appends the payloads to.
+    """
+    _settle_consent(page)
+    _request_result_market(page, held)
+    _scroll_cards(page, held)
+
+
+def _await_cards(page: Page, held: list[str]) -> None:
+    """
+    Wait until a page has published its cards and gone quiet.
 
     Parameters
     ----------
     page : Page
         Page the capture drives.
-    url : str
-        Coupon URL to open.
-    timeout_ms : int
-        Maximum wait in milliseconds for navigation.
+    held : list[str]
+        Mutable list the response listener appends the payloads to.
+
+    Note
+    ----
+    A page without any priced card ends the wait once its links are rendered and
+    no further payload arrives.
     """
-    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-    page.wait_for_timeout(PAGE_SETTLE_MS)
+    waited = 0
+    quiet = 0
+    known = 0
+    while waited < PAGE_WAIT_MS and quiet < QUIET_POLLS:
+        page.wait_for_timeout(CARD_POLL_MS)
+        waited += CARD_POLL_MS
+        ready = bool(_merge_cards(held)) or _links_are_rendered(page)
+        quiet = quiet + 1 if ready and len(held) == known else 0
+        known = len(held)
 
 
-def _request_result_market(page: Page) -> None:
+def _links_are_rendered(page: Page) -> bool:
+    """
+    Report whether a page rendered the links below its sport menu.
+
+    Parameters
+    ----------
+    page : Page
+        Page the capture drives.
+
+    Returns
+    -------
+    bool
+        True when the page links a coupon or a competition.
+    """
+    return any(
+        COMPETITION_LINK_PATTERN.match(link) or COUPON_LINK_PATTERN.match(unquote(link))
+        for link in page.evaluate(PAGE_LINKS_SCRIPT)
+    )
+
+
+def _request_result_market(page: Page, held: list[str]) -> None:
     """
     Bring a rendered coupon to its plain match-result market.
 
@@ -384,15 +602,45 @@ def _request_result_market(page: Page) -> None:
     ----------
     page : Page
         Page holding the rendered coupon.
+    held : list[str]
+        Mutable list the response listener appends the payloads to.
 
     Note
     ----
-    Prices only render once the cookie notice is answered and the coupon has
-    re-requested its cards for the answer the market switcher received.
+    A coupon whose cards already carry the result needs no switch, and changing
+    the market makes the app request every visible card again.
     """
-    _settle_consent(page)
+    cards = _merge_cards(held)
+    if cards and all(_carries_result(card) for card in cards):
+        return
+    known = len(held)
     _select_result_market(page)
-    page.wait_for_timeout(COUPON_SETTLE_MS)
+    for _ in range(QUIET_POLLS):
+        page.wait_for_timeout(CARD_POLL_MS)
+        if len(held) > known:
+            return
+
+
+def _scroll_cards(page: Page, held: list[str]) -> None:
+    """
+    Scroll a page until it stops publishing further cards.
+
+    Parameters
+    ----------
+    page : Page
+        Page holding the rendered coupon.
+    held : list[str]
+        Mutable list the response listener appends the payloads to.
+    """
+    page.mouse.move(COUPON_VIEWPORT["width"] // 2, COUPON_VIEWPORT["height"] // 4)
+    quiet = 0
+    for _ in range(SCROLL_STEPS):
+        known = len(held)
+        page.mouse.wheel(0, SCROLL_STEP_PX)
+        page.wait_for_timeout(CARD_POLL_MS)
+        quiet = quiet + 1 if len(held) == known else 0
+        if quiet >= QUIET_POLLS - 2:
+            return
 
 
 def _settle_consent(page: Page) -> None:
@@ -559,43 +807,44 @@ def _cards_of(body: str) -> list[dict]:
     Returns
     -------
     list[dict]
-        Event card documents, or an empty list when the payload is absent, is
-        not JSON, or holds no card.
+        Event card documents, or an empty list when the payload is not JSON or
+        holds no card.
     """
     try:
         document = json.loads(body)
     except json.JSONDecodeError:
         return []
-    documents = document if isinstance(document, list) else [document]
-    cards: list[dict] = []
-    for item in documents:
-        data = item.get("data") if isinstance(item, dict) else None
-        if isinstance(data, dict):
-            cards.extend(_event_cards(data.get(CARDS_FIELD)))
-    return cards
+    return list(_event_cards(document))
 
 
-def _event_cards(nodes: Any) -> list[dict]:
+def _event_cards(node: Any) -> Iterator[dict]:
     """
-    Keep the event cards of one response field.
+    Walk a captured payload for its event cards.
 
     Parameters
     ----------
-    nodes : Any
-        Value of the response field holding card documents.
+    node : Any
+        Part of the payload to walk.
 
     Returns
     -------
-    list[dict]
-        Card documents carrying a market, ignoring the other card types.
+    Iterator[dict]
+        Card documents carrying a market, in payload order.
+
+    Note
+    ----
+    The first cards of a coupon arrive nested inside its card group and only the
+    later ones arrive on their own, so a small coupon would be missed entirely
+    by reading the top level alone.
     """
-    if not isinstance(nodes, list):
-        return []
-    return [
-        node
-        for node in nodes
-        if isinstance(node, dict) and node.get("__typename") == EVENT_CARD_TYPE
-    ]
+    if isinstance(node, dict):
+        if node.get("__typename") == EVENT_CARD_TYPE:
+            yield node
+            return
+        node = list(node.values())
+    if isinstance(node, list):
+        for child in node:
+            yield from _event_cards(child)
 
 
 def _keep_richest(merged: dict[str, dict], card: dict) -> None:
@@ -612,34 +861,67 @@ def _keep_richest(merged: dict[str, dict], card: dict) -> None:
     Note
     ----
     A coupon re-publishes a card whenever its market changes, and a batch can
-    arrive before the prices are attached, so the version holding more priced
-    runners wins. A card published without a urn is kept under its own key,
+    arrive before the prices are attached, so the plain result wins over any
+    other market, and then the version holding more priced runners. A card published without a urn is kept under its own key,
     because two such cards cannot be told apart.
     """
     key = str(card.get("urn") or "")
     if not key:
         merged[str(len(merged))] = card
         return
-    if key not in merged or _priced_runner_count(card) > _priced_runner_count(merged[key]):
+    if key not in merged or _card_rank(card) > _card_rank(merged[key]):
         merged[key] = card
 
 
-def _priced_runner_count(card: dict) -> int:
+def _card_market(card: dict) -> dict:
     """
-    Count the runners of a card that already carry a price.
+    Read the sportsbook market of a card.
 
     Parameters
     ----------
     card : dict
-        Card document to measure.
+        Card document to read.
 
     Returns
     -------
-    int
-        Number of runners of the card's sportsbook market that hold a decimal
-        price.
+    dict
+        The card's sportsbook market, or an empty dict when it carries none.
     """
-    market = ((card.get("displayRunners") or {}).get("sportsbook") or {}).get("market") or {}
-    runners = market.get("sportsbookRunners") or []
-    return sum(1 for runner in runners if (runner.get("odds") or {}).get("decimal"))
+    return ((card.get("displayRunners") or {}).get("sportsbook") or {}).get("market") or {}
 
+
+def _carries_result(card: dict) -> bool:
+    """
+    Report whether a card carries the plain match-result market.
+
+    Parameters
+    ----------
+    card : dict
+        Card document to read.
+
+    Returns
+    -------
+    bool
+        True when the market type is one the parser accepts.
+    """
+    return _card_market(card).get("marketType") in RESULT_MARKET_TYPES
+
+
+def _card_rank(card: dict) -> tuple[bool, int]:
+    """
+    Rank a card by how useful its market is.
+
+    Parameters
+    ----------
+    card : dict
+        Card document to rank.
+
+    Returns
+    -------
+    tuple[bool, int]
+        Whether the card carries the plain result, then how many of its runners
+        hold a decimal price.
+    """
+    runners = _card_market(card).get("sportsbookRunners") or []
+    priced = sum(1 for runner in runners if (runner.get("odds") or {}).get("decimal"))
+    return _carries_result(card), priced

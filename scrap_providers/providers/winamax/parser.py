@@ -80,7 +80,7 @@ COMPETITION_SELECTOR = ".sc-EyKLS"
 # Business rule: A result market needs exactly two named participants, and team
 # cards and individual cards expose their names under different hooks.
 # Format: CSS class selector list.
-PARTICIPANT_SELECTOR = ".sc-erIqft, .sc-kqoWQt"
+PARTICIPANT_SELECTOR = ".sc-fmNzgT.hNHTUD"
 
 # What: CSS selector for the market group of a card.
 # Business rule: A card renders its pre-match market in this group; other groups
@@ -97,7 +97,7 @@ OUTCOME_SELECTOR = ".bet-group-outcome-odd"
 # Business rule: The label is what tells a result outcome apart from a total or
 # handicap outcome, so it is read instead of the outcome's position alone.
 # Format: CSS class selector.
-OUTCOME_LABEL_SELECTOR = ".sc-iCbVgq"
+OUTCOME_LABEL_SELECTOR = ".sc-hVWoed.lbHPSl"
 
 # What: CSS selector for the decimal price inside one outcome.
 # Business rule: The price is read from this node rather than from the outcome

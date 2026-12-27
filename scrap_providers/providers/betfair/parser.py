@@ -127,17 +127,17 @@ SPORT_BY_ID = {
 # verified against, so a coupon still lands on a stable slug.
 # Format: Dict of lowercase Spanish sport label to lowercase sport slug.
 SPORT_BY_NAME = {
-    "fÃºtbol": "football",
+    "fútbol": "football",
     "tenis": "tennis",
     "baloncesto": "basketball",
     "balonmano": "handball",
     "voleibol": "volleyball",
     "hockey hielo": "ice_hockey",
-    "bÃ©isbol": "baseball",
-    "fÃºtbol americano": "american_football",
-    "fÃºtbol australiano": "australian_football",
-    "fÃºtbol sala": "futsal",
-    "bÃ¡dminton": "badminton",
+    "béisbol": "baseball",
+    "fútbol americano": "american_football",
+    "fútbol australiano": "australian_football",
+    "fútbol sala": "futsal",
+    "bádminton": "badminton",
     "tenis de mesa": "table_tennis",
     "criquet": "cricket",
     "dardos": "darts",
@@ -150,14 +150,14 @@ SPORT_BY_NAME = {
     "motor": "motorsport",
     "esports": "esports",
     "ciclismo": "cycling",
-    "polÃ­tica": "politics",
+    "política": "politics",
 }
 
 # What: Spanish weekday abbreviations indexed by ``datetime.weekday``.
 # Business rule: The kickoff label is presented to Spanish-speaking users, and
 # ``weekday`` numbers Monday as zero.
 # Format: Tuple of three-letter abbreviations.
-WEEKDAY_LABELS = ("lun", "mar", "miÃ©", "jue", "vie", "sÃ¡b", "dom")
+WEEKDAY_LABELS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
 
 # What: Spanish month abbreviations indexed by ``datetime.month - 1``.
 # Business rule: The kickoff label is presented to Spanish-speaking users.
@@ -242,7 +242,7 @@ def resolve_sport(sport_id: Any, sport_name: str) -> str:
     sport_id : Any
         Provider sport id, such as ``1``.
     sport_name : str
-        Provider sport label, such as ``FÃºtbol``.
+        Provider sport label, such as ``Fútbol``.
 
     Returns
     -------

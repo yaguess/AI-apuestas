@@ -32,9 +32,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Capture one page instead of discovering and walking every route",
     )
     parser.add_argument(
-        "--sports-only",
+        "--with-competitions",
         action="store_true",
-        help="Capture each sport coupon only, skipping the per-competition coupons",
+        help="Also walk the per-competition coupons of each sport (much slower)",
     )
     parser.add_argument(
         "--html-file",

@@ -709,7 +709,7 @@ def _event_quotes(
     )
     if context is None:
         return []
-    priced = _result_selections(event)
+    priced = _result_selections(event, sport)
     if priced is None:
         return []
     market_name, selections, prices = priced

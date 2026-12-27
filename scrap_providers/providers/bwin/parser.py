@@ -179,6 +179,7 @@ UNAVAILABLE_PRICE_PATTERN = re.compile(r"^[-\u2013\u2014]+$")
 # words hyphenated exactly as Bwin writes them in the route.
 SPORT_BY_ROUTE = {
     "futbol": "football",
+    "futbol-sala": "futsal",
     "baloncesto": "basketball",
     "tenis": "tennis",
     "tenis-de-mesa": "table_tennis",
@@ -333,6 +334,23 @@ class EventContext(NamedTuple):
     raw_file: str
 
 
+def sport_route_name(route: str) -> str:
+    """
+    Read the sport name of a Bwin sport route.
+
+    Parameters
+    ----------
+    route : str
+        Route segment such as ``fútbol-4``, or a bare sport name.
+
+    Returns
+    -------
+    str
+        Lowercase accent-free route name without its numeric suffix.
+    """
+    return SPORT_ROUTE_SUFFIX_PATTERN.sub("", _normalized(unquote(route)))
+
+
 def resolve_sport(route: str) -> str:
     """
     Map a Bwin sport route to a stable sport identifier.
@@ -340,7 +358,7 @@ def resolve_sport(route: str) -> str:
     Parameters
     ----------
     route : str
-        Route segment such as ``fÃºtbol-4``, or a bare sport name.
+        Route segment such as ``fútbol-4``, or a bare sport name.
 
     Returns
     -------
@@ -352,7 +370,7 @@ def resolve_sport(route: str) -> str:
     An unknown route becomes a slug rather than a bare ``unknown``, so a new
     sport stays distinguishable instead of hiding among the rest.
     """
-    name = SPORT_ROUTE_SUFFIX_PATTERN.sub("", _normalized(unquote(route)))
+    name = sport_route_name(route)
     if not name:
         return "unknown"
     if name in SPORT_BY_ROUTE:

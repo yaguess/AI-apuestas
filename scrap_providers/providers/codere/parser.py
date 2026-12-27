@@ -98,6 +98,25 @@ SPORT_ICON_PATTERN = re.compile(r"icon-(?P<handle>[a-z0-9_]+)-color\.svg")
 # Format: CSS element-and-class selector.
 PARTICIPANT_SELECTOR = ".participants p"
 
+# What: CSS selectors for participants in cards that use set-score components.
+# Business rule: Tennis cards may render names in set-score rows instead of
+# the standard participants container, but both layouts represent the same
+# two result-market participants.
+# Format: CSS selector list.
+# What: CSS selector for a left participant in set-score cards.
+# Business rule: Set-score tennis layouts repeat the participant in each set,
+# so the first matching left name identifies the home participant.
+# Format: CSS descendant selector.
+SET_LEFT_PARTICIPANT_SELECTOR = "sp-game-score-sets p.sp-text-title.sp-text-left"
+
+# What: CSS selector for a right participant in set-score cards.
+# Business rule: Set-score tennis layouts repeat the participant in each set,
+# and score nodes are excluded so the first matching name is the away participant.
+# Format: CSS descendant selector.
+SET_RIGHT_PARTICIPANT_SELECTOR = (
+    "sp-game-score-sets p.sp-text-title.sp-text-right:not(.sp-text-color-score)"
+)
+
 # What: CSS selector for one result button group of a card.
 # Business rule: A card exposes one button group per market, so the group is the
 # unit a market is recognised in.
@@ -550,6 +569,21 @@ def _event_context(
         return None
     date_label, event_time = kickoff
     participants = [_clean_text(node.get_text()) for node in card.select(PARTICIPANT_SELECTOR)]
+    if not participants:
+        left = card.select(SET_LEFT_PARTICIPANT_SELECTOR)
+        right = card.select(SET_RIGHT_PARTICIPANT_SELECTOR)
+        left_names = [_clean_text(node.get_text()) for node in left]
+        right_names = [_clean_text(node.get_text()) for node in right]
+        unique_left_names = list(dict.fromkeys(name for name in left_names if name))
+        if len(unique_left_names) >= 2:
+            participants = unique_left_names[:2]
+        elif any(right_names):
+            participants = [
+                next(name for name in left_names if name),
+                next(name for name in right_names if name),
+            ]
+        else:
+            participants = []
     if len(participants) != 2:
         raise CodereParseError(f"Expected two participants; got {len(participants)}")
     home, away = participants

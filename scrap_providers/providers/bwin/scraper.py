@@ -8,7 +8,9 @@ opened and by the widgets on it, not by a separate document per view.
 Navigation                    What it selects
 ============================  =============================================
 ``/es/sports/todas``          Directory naming every public sport route
-``/es/sports/<sport>``        The sport's own coupon
+``/es/sports/<sport>``        A highlights page showing a few events only
+``/es/sports/<sport>/apuestas``
+                              The sport's whole coupon
 calendar day tabs             One day of that coupon (Hoy, Manana, ...)
 ``/es/sports/<sport>/apuestas/competiciones``
                               Directory naming every entry of the sport
@@ -16,10 +18,15 @@ calendar day tabs             One day of that coupon (Hoy, Manana, ...)
                               A country or tournament coupon of that sport
 ============================  =============================================
 
-Every route is discovered from the rendered page and every entry is walked, so
-the capture covers the public pre-match coupon instead of the view the browser
-happened to open. Rows are read one scroll step at a time and merged by event
-link, because the grid rebuilds its rows while a coupon scrolls.
+Every sport route is discovered from the rendered page and its whole coupon is
+walked. The country and tournament coupons are subsets of it, so they are only
+walked on request.
+
+A page is served pre-rendered and rebuilt once the application starts, which
+blanks the coupon for several seconds, so a coupon is only read after the
+application has requested its own fixtures. The coupon then grows by one batch
+each time its end is reached. Rows are read one scroll step at a time and merged
+by event link, because the grid rebuilds its rows while a coupon scrolls.
 """
 
 from __future__ import annotations
@@ -29,10 +36,11 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
-from playwright.sync_api import BrowserContext, Error as PlaywrightError, Page
+from playwright.sync_api import BrowserContext, Error as PlaywrightError, Page, Response
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import skip_heavy_resources
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import BwinError
 from .parser import (
@@ -43,6 +51,7 @@ from .parser import (
     PARTICIPANT_SELECTOR,
     SOURCE_ATTRIBUTE,
     SPORT_ATTRIBUTE,
+    sport_route_name,
 )
 from .storage import save_raw_html
 
@@ -84,10 +93,11 @@ COMPETITION_DIRECTORY_TEMPLATE = (
     f"{SPORTS_PATH}/{{route}}/{APUESTAS_PATH_SEGMENT}/{COMPETITIONS_PATH_SEGMENT}"
 )
 
-# What: Path template of a sport's public page.
-# Use case: Builds the page a discovered sport route names.
+# What: Path template of a sport's whole coupon.
+# Business rule: The sport's own page only shows a highlights widget, while this
+# route lists every event the sport offers.
 # Format: Format string taking the sport route segment.
-SPORT_PATH_TEMPLATE = f"{SPORTS_PATH}/{{route}}"
+SPORT_PATH_TEMPLATE = f"{SPORTS_PATH}/{{route}}/{APUESTAS_PATH_SEGMENT}"
 
 # What: Directory entries that are views rather than sports.
 # Business rule: The sport directory lists the live coupon, today's coupon, and
@@ -101,6 +111,22 @@ NON_SPORT_ROUTE_SEGMENTS = (
     "news",
     "betbuilderplus",
     "apuestas",
+)
+
+# What: Sport names that never price a two-participant result.
+# Business rule: Races and politics only sell outrights, so their coupons hold no
+# quote and opening them would only lengthen the capture.
+# Format: Tuple of lowercase accent-free route names without numeric suffix.
+OUTRIGHT_SPORT_NAMES = (
+    "biatlon",
+    "ciclismo",
+    "esqui-alpino",
+    "esqui-de-fondo",
+    "formula-1",
+    "golf",
+    "nascar",
+    "politica",
+    "salto-de-esqui",
 )
 
 # What: First-level directory segments that list entries instead of pricing them.
@@ -143,9 +169,28 @@ COMPETITION_SELECTOR = ".cgd-title"
 
 # What: CSS selector for the element that scrolls a rendered coupon.
 # Use case: The coupon lives in a widget viewport, and scrolling it is what makes
-# the grid create its remaining competition groups.
-# Format: CSS class selector.
-SCROLL_CONTAINER_SELECTOR = ".ng-scroll-viewport"
+# the grid create its remaining competition groups. The side columns own such a
+# viewport too, so only the one holding the main column is scrolled.
+# Format: CSS selector.
+SCROLL_CONTAINER_SELECTOR = ".ng-scroll-viewport:has(ms-main-column)"
+
+# What: CSS selector for the marker shown while a coupon has further events.
+# Business rule: The grid requests its next batch when this marker is reached, so
+# a coupon still rendering it has not been read to its end.
+# Format: CSS element selector.
+SHOW_MORE_SELECTOR = "ms-grid-show-more"
+
+# What: URL fragment of the request the application prices a coupon with.
+# Business rule: The page is served pre-rendered and rebuilt when the application
+# starts, so this request is what tells the live coupon from the snapshot.
+# Format: Absolute path fragment.
+FIXTURES_PATH_MARKER = "/bettingoffer/fixtures"
+
+# What: Longest wait for the application to request a coupon's fixtures.
+# Business rule: The application takes many seconds to start on a busy computer,
+# and a coupon read earlier would be blanked while it is being read.
+# Units: Milliseconds.
+APPLICATION_START_TIMEOUT_MS = 45_000
 
 # What: CSS selector for the event link of a row.
 # Use case: Two steps that render the same event are merged by this link, so an
@@ -195,7 +240,7 @@ CONSENT_BUTTON_TIMEOUT_MS = 5_000
 # this bounds the pages that render no coupon at all while staying short enough
 # to walk the whole route tree.
 # Units: Milliseconds.
-COUPON_RENDER_TIMEOUT_MS = 18_000
+COUPON_RENDER_TIMEOUT_MS = 30_000
 
 # What: Timeout for one coupon to render on a per-competition route.
 # Business rule: Several entries of a sport are directory pages rather than
@@ -240,6 +285,18 @@ SCROLL_SETTLE_MS = 1_200
 # that keeps growing from looping without end.
 # Units: Count of steps.
 SCROLL_STEPS = 120
+
+# What: Number of unchanged scroll steps that end a walk with events pending.
+# Business rule: The next batch takes seconds to arrive, so a coupon still
+# announcing further events is given more steps before it is abandoned.
+# Units: Count of consecutive steps.
+PENDING_SETTLED_STEPS = 15
+
+# What: Distance scrolled back before the end of a coupon is reached again.
+# Business rule: The grid requests its next batch only when its marker comes into
+# view, so a coupon already resting at its end would never request one.
+# Units: CSS pixels.
+SCROLL_BACK_PX = -1_500
 
 # What: Number of unchanged scroll steps that end a scroll walk.
 # Business rule: A coupon has been read to its end once the scroll position and
@@ -437,12 +494,15 @@ def sport_routes_from(hrefs: list[str]) -> list[str]:
     Note
     ----
     Views the directory lists beside the sports, such as the live and today
-    coupons, are dropped so only a route that names a sport is captured.
+    coupons, are dropped so only a route that names a sport is captured, and so
+    are the sports that only sell outrights.
     """
     routes: list[str] = []
     for href in hrefs:
         segment = _sport_segment(href)
         if not segment or segment in NON_SPORT_ROUTE_SEGMENTS or segment in routes:
+            continue
+        if sport_route_name(segment) in OUTRIGHT_SPORT_NAMES:
             continue
         routes.append(segment)
     return routes
@@ -490,7 +550,7 @@ def scrape_bwin(
     headless: bool = True,
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
     url: str = "",
-    sports_only: bool = False,
+    with_competitions: bool = False,
 ) -> tuple[Path, str]:
     """
     Capture Bwin's public pre-match coupon and save the raw HTML.
@@ -505,9 +565,8 @@ def scrape_bwin(
         Maximum wait in milliseconds for navigation and DOM operations.
     url : str
         Single page to capture, empty to discover and walk every route.
-    sports_only : bool
-        Whether to skip the per-country and per-tournament coupons of each
-        sport.
+    with_competitions : bool
+        Whether each sport's country and tournament coupons are walked too.
 
     Returns
     -------
@@ -521,13 +580,13 @@ def scrape_bwin(
     """
     captured_at = datetime.now(timezone.utc)
     html, final_url = _capture_pages(
-        url, sports_only, headless=headless, timeout_ms=timeout_ms
+        url, with_competitions, headless=headless, timeout_ms=timeout_ms
     )
     return save_raw_html(data_dir, html, captured_at), final_url
 
 
 def _capture_pages(
-    url: str, sports_only: bool, *, headless: bool, timeout_ms: int
+    url: str, with_competitions: bool, *, headless: bool, timeout_ms: int
 ) -> tuple[str, str]:
     """
     Render every requested route in one fresh browser.
@@ -536,9 +595,8 @@ def _capture_pages(
     ----------
     url : str
         Single page to capture, empty to discover and walk every route.
-    sports_only : bool
-        Whether to skip the per-country and per-tournament coupons of each
-        sport.
+    with_competitions : bool
+        Whether each sport's country and tournament coupons are walked too.
     headless : bool
         Whether Chromium runs without a visible window.
     timeout_ms : int
@@ -567,13 +625,14 @@ def _capture_pages(
                 user_agent=USER_AGENT,
                 viewport=COUPON_VIEWPORT,
             )
-            return _walk_pages(context, url, sports_only, timeout_ms)
+            skip_heavy_resources(context)
+            return _walk_pages(context, url, with_competitions, timeout_ms)
         finally:
             browser.close()
 
 
 def _walk_pages(
-    context: BrowserContext, url: str, sports_only: bool, timeout_ms: int
+    context: BrowserContext, url: str, with_competitions: bool, timeout_ms: int
 ) -> tuple[str, str]:
     """
     Capture every route the capture covers and combine the groups they rendered.
@@ -584,9 +643,8 @@ def _walk_pages(
         Browser context the capture pages are created in.
     url : str
         Single page to capture, empty to discover and walk every route.
-    sports_only : bool
-        Whether to skip the per-country and per-tournament coupons of each
-        sport.
+    with_competitions : bool
+        Whether each sport's country and tournament coupons are walked too.
     timeout_ms : int
         Maximum wait in milliseconds for navigation and DOM operations.
 
@@ -603,12 +661,12 @@ def _walk_pages(
     Note
     ----
     A single page URL captures that page only, while discovery captures every
-    sport coupon and, unless they are excluded, the country and tournament
-    coupons of every sport.
+    sport coupon and, when requested, the country and tournament coupons of
+    every sport.
     """
-    with_competitions = not (sports_only or url)
     targets = [url] if url else _discover_routes(context, timeout_ms)
-    parts, first_url = _capture_all(context, targets, with_competitions, timeout_ms)
+    walk_entries = with_competitions and not url
+    parts, first_url = _capture_all(context, targets, walk_entries, timeout_ms)
     if not parts:
         raise BwinScrapeError("No event rows were rendered on any captured page")
     return _wrap_groups(parts), first_url
@@ -716,6 +774,8 @@ def _capture_sport(
     page.set_default_timeout(timeout_ms)
     try:
         return _read_route(page, target, with_competitions, timeout_ms)
+    except PlaywrightError:
+        return None
     finally:
         page.close()
 
@@ -743,16 +803,60 @@ def _read_route(
         Final URL and the route's marked groups, or None when it renders no
         coupon.
     """
-    if not _open_page(page, _absolute_url(target), timeout_ms):
+    if not _open_coupon(page, _absolute_url(target), timeout_ms):
         return None
     sport = _sport_segment(page.url)
     groups: dict[str, CapturedGroup] = {}
-    _read_coupon(page, groups, COUPON_RENDER_TIMEOUT_MS)
+    _read_sport_coupon(page, groups, timeout_ms)
     if with_competitions:
         _read_competitions(page, sport, groups, timeout_ms)
     if not groups:
         return None
     return page.url, _render_groups(groups, sport)
+
+
+def _read_sport_coupon(
+    page: Page, groups: dict[str, CapturedGroup], timeout_ms: int
+) -> None:
+    """
+    Capture a sport's coupon, loading it once more when it stays incomplete.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page showing the sport's coupon.
+    groups : dict[str, CapturedGroup]
+        Groups captured so far, extended with the coupon's groups.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Note
+    ----
+    The application sometimes fails to start or to deliver a batch, and one bad
+    load must not cost a sport its events.
+    """
+    _read_coupon(page, groups, COUPON_RENDER_TIMEOUT_MS)
+    if _is_incomplete(page, groups) and _open_coupon(page, page.url, timeout_ms):
+        _read_coupon(page, groups, COUPON_RENDER_TIMEOUT_MS)
+
+
+def _is_incomplete(page: Page, groups: dict[str, CapturedGroup]) -> bool:
+    """
+    Report whether a sport's coupon was not read to its end.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page the coupon was read in.
+    groups : dict[str, CapturedGroup]
+        Groups captured from the coupon.
+
+    Returns
+    -------
+    bool
+        True when nothing was read or the coupon still announces events.
+    """
+    return not groups or _has_more_events(page)
 
 
 def _read_competitions(
@@ -810,7 +914,7 @@ def _capture_entry(
     the sport's other coupons.
     """
     try:
-        if not _open_page(page, _absolute_url(route), timeout_ms):
+        if not _open_coupon(page, _absolute_url(route), timeout_ms):
             return
         _read_coupon(page, groups, COUPON_ENTRY_TIMEOUT_MS)
     except PlaywrightError:
@@ -884,6 +988,56 @@ def _day_tabs(page: Page) -> list[dict]:
         no calendar.
     """
     return page.evaluate(DAY_TABS_SCRIPT, DAY_TAB_SELECTOR)
+
+
+def _open_coupon(page: Page, url: str, timeout_ms: int) -> bool:
+    """
+    Open a coupon and wait until the application has taken it over.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page to navigate.
+    url : str
+        Absolute URL to open.
+    timeout_ms : int
+        Maximum wait in milliseconds for the navigation.
+
+    Returns
+    -------
+    bool
+        True when the document loaded without a client or server error.
+
+    Note
+    ----
+    A page whose application never requests fixtures is still reported as open,
+    because its pre-rendered coupon can be read.
+    """
+    started: list[str] = []
+
+    def listener(response: Response) -> None:
+        """
+        Note a fixtures response of the application.
+
+        Parameters
+        ----------
+        response : Response
+            Response the page received.
+        """
+        if FIXTURES_PATH_MARKER in response.url:
+            started.append(response.url)
+
+    page.on("response", listener)
+    try:
+        if not _open_page(page, url, timeout_ms):
+            return False
+        waited = 0
+        while not started and waited < APPLICATION_START_TIMEOUT_MS:
+            page.wait_for_timeout(RENDER_POLL_MS)
+            waited += RENDER_POLL_MS
+    finally:
+        page.remove_listener("response", listener)
+    return True
 
 
 def _open_page(page: Page, url: str, timeout_ms: int) -> bool:
@@ -1050,22 +1204,25 @@ def _walk_coupon(page: Page, groups: dict[str, CapturedGroup]) -> None:
     Note
     ----
     Each step reads the rows the grid currently holds, and rows an earlier step
-    already reported are merged instead of read again.
+    already reported are merged instead of read again. A coupon that announces
+    further events is given longer to deliver them.
     """
     previous = None
     stable = 0
     for _ in range(SCROLL_STEPS):
         _merge_groups(groups, _read_groups(page), page.url)
-        state = (_scroll_coupon(page), _total_rows(groups))
+        state = (_advance_coupon(page, stalled=stable > 0), _total_rows(groups))
         stable = stable + 1 if state == previous else 0
         previous = state
-        if stable >= SCROLL_SETTLED_STEPS:
+        if stable >= PENDING_SETTLED_STEPS:
+            break
+        if stable >= SCROLL_SETTLED_STEPS and not _has_more_events(page):
             break
 
 
-def _scroll_coupon(page: Page) -> int:
+def _has_more_events(page: Page) -> bool:
     """
-    Scroll the coupon one step further towards its end.
+    Report whether the coupon still announces further events.
 
     Parameters
     ----------
@@ -1074,12 +1231,53 @@ def _scroll_coupon(page: Page) -> int:
 
     Returns
     -------
+    bool
+        True when the grid renders its marker for a pending batch.
+    """
+    return page.locator(SHOW_MORE_SELECTOR).count() > 0
+
+
+def _advance_coupon(page: Page, *, stalled: bool) -> int:
+    """
+    Move the coupon one step further towards its end.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the coupon.
+    stalled : bool
+        Whether the previous step changed nothing, so the end of the coupon has
+        to be reached again to be noticed.
+
+    Returns
+    -------
+    int
+        Scroll position reached after the step.
+    """
+    if stalled:
+        _scroll_coupon(page, SCROLL_BACK_PX)
+    return _scroll_coupon(page, SCROLL_STEP_PX)
+
+
+def _scroll_coupon(page: Page, step_px: int) -> int:
+    """
+    Scroll the coupon by one step.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page holding the coupon.
+    step_px : int
+        Distance to scroll in CSS pixels, negative to scroll back.
+
+    Returns
+    -------
     int
         Scroll position reached after the step.
     """
     position = page.evaluate(
         SCROLL_COUPON_SCRIPT,
-        {"container": SCROLL_CONTAINER_SELECTOR, "step": SCROLL_STEP_PX},
+        {"container": SCROLL_CONTAINER_SELECTOR, "step": step_px},
     )
     page.wait_for_timeout(SCROLL_SETTLE_MS)
     return int(position[1])

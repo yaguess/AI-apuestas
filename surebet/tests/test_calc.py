@@ -12,6 +12,7 @@ from surebet.calc import (
     evaluate_financial,
     implied_probability,
     implied_probability_sum,
+    rounded_stakes,
     is_arbitrage,
     size_stake,
     value_over_time,
@@ -58,6 +59,20 @@ class ArbitrageCoreTests(unittest.TestCase):
         staked = size_stake(legs, Decimal("1000"))
         self.assertEqual([leg.stake for leg in staked], [Decimal("500.00"), Decimal("500.00")])
         self.assertEqual([leg.net_payout for leg in staked], [Decimal("1050.00")] * 2)
+
+    def test_rounded_stakes_match_exhaustive_search(self) -> None:
+        total = Decimal("10")
+        for prices in (("2.28", "3.5", "4.30"), ("1.05", "15", "41"), ("2.1", "3.333", "5.5")):
+            odds = dict(zip(("home", "draw", "away"), map(Decimal, prices)))
+            stakes, payout = rounded_stakes(odds, total)
+            self.assertEqual(sum(stakes.values()), total)
+            self.assertTrue(all(stake % Decimal("0.1") == 0 for stake in stakes.values()))
+            best = max(
+                min(Decimal(h) * odds["home"], Decimal(d) * odds["draw"],
+                    Decimal(100 - h - d) * odds["away"]) / 10
+                for h in range(101) for d in range(101 - h)
+            )
+            self.assertEqual(payout, best)
 
     def test_size_stake_respects_max_stake_limit(self) -> None:
         legs = [

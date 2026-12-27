@@ -15,6 +15,14 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Iterable
 
+from surebet.calc import rounded_stakes
+
+# What: Total amount split across the outcomes of each opportunity.
+# Business rule: Stakes are suggested per 100 euros and never use more than one
+# decimal, even when that rounding costs some return.
+# Format: Euros.
+TOTAL_STAKE = Decimal("100")
+
 
 def normalize_name(value: str) -> str:
     """
@@ -272,6 +280,7 @@ def opportunity_for_event(event: tuple, records: list[dict]) -> dict | None:
     sport, home, away, market = event
     selections = ("home", "draw", "away") if market == "1X2" else ("home", "away")
     best: dict[str, tuple[Decimal, str]] = {}
+    captured: dict[str, datetime] = {}
     providers: set[str] = set()
     for record in records:
         selection = str(record.get("selection", ""))
@@ -282,6 +291,7 @@ def opportunity_for_event(event: tuple, records: list[dict]) -> dict | None:
         providers.add(provider)
         if selection not in best or odds > best[selection][0]:
             best[selection] = (odds, provider)
+            captured[selection] = capture_timestamp(record)
     if set(best) != set(selections) or len(providers) < 2:
         return None
     implied_sum = sum(
@@ -298,6 +308,7 @@ def opportunity_for_event(event: tuple, records: list[dict]) -> dict | None:
         "implied_sum": implied_sum,
         "gross_roi": Decimal(1) / implied_sum - Decimal(1),
         "best": best,
+        "oldest_capture": min(captured.values()),
     }
 
 
@@ -337,15 +348,21 @@ def print_opportunities(opportunities: list[dict]) -> None:
         return
     print(f"Found {len(opportunities)} cross-provider opportunity(s):")
     for opportunity in opportunities:
+        stakes, payout = rounded_stakes(
+            {selection: odds for selection, (odds, _) in opportunity["best"].items()},
+            TOTAL_STAKE,
+        )
         odds_text = " | ".join(
-            f"{selection}={odds:.2f}@{provider}"
+            f"{selection}={odds:.2f}@{provider} bet {stakes[selection]:.1f} EUR"
             for selection, (odds, provider) in opportunity["best"].items()
         )
         print(
             f"- {opportunity['home']} v {opportunity['away']} "
             f"[{opportunity['sport']} / {opportunity['market']}] "
             f"{odds_text}; implied sum={opportunity['implied_sum']:.6f}; "
-            f"gross margin={opportunity['gross_roi'] * 100:.3f}%"
+            f"gross margin={opportunity['gross_roi'] * 100:.3f}%; "
+            f"with these bets: {TOTAL_STAKE} EUR returns at least {payout:.2f} EUR "
+            f"({(payout / TOTAL_STAKE - 1) * 100:+.2f}%)"
         )
 
 
@@ -366,7 +383,38 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("scrap_providers") / "data",
     )
+    parser.add_argument("--json", action="store_true")
     return parser
+
+
+def json_opportunity(opportunity: dict) -> dict:
+    """
+    Convert one opportunity to JSON-safe values.
+
+    Parameters
+    ----------
+    opportunity : dict
+        Opportunity record containing Decimal values.
+
+    Returns
+    -------
+    dict
+        JSON-safe opportunity record.
+    """
+    return {
+        "sport": opportunity["sport"],
+        "home": opportunity["home"],
+        "away": opportunity["away"],
+        "market": opportunity["market"],
+        "implied_sum": str(opportunity["implied_sum"]),
+        "gross_roi": str(opportunity["gross_roi"]),
+        "gross_margin_percent": str(opportunity["gross_roi"] * Decimal("100")),
+        "best": {
+            selection: [str(odds), provider]
+            for selection, (odds, provider) in opportunity["best"].items()
+        },
+        "oldest_capture": opportunity["oldest_capture"].isoformat(),
+    }
 
 
 def main() -> int:
@@ -380,6 +428,9 @@ def main() -> int:
     """
     args = build_parser().parse_args()
     opportunities = find_opportunities(latest_quotes(args.data_dir))
+    if args.json:
+        print(json.dumps([json_opportunity(item) for item in opportunities]))
+        return 0
     print_opportunities(opportunities)
     return 0
 
