@@ -198,7 +198,12 @@ def send_blocks(config: TelegramConfig, blocks: Iterable[str]) -> None:
     if not config.chat_id:
         raise TelegramError(f"{CHAT_ID_KEY} is not set; run this module with --setup")
     for text in pack_messages(blocks):
-        call_api(config.token, "sendMessage", {"chat_id": config.chat_id, "text": text})
+        payload = {
+            "chat_id": config.chat_id,
+            "text": text,
+            "link_preview_options": {"is_disabled": True},
+        }
+        call_api(config.token, "sendMessage", payload)
 
 
 def private_chats(updates: Iterable[dict]) -> dict[str, str]:

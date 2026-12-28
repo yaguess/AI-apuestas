@@ -15,6 +15,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Callable
 
 from scrap_providers.common_functions.run_lock import RunInProgressError, run_lock
 from scrap_providers.common_functions.telegram import (
@@ -22,7 +23,13 @@ from scrap_providers.common_functions.telegram import (
     load_config,
     send_blocks,
 )
-from surebet.alert_message import build_run_summary
+from surebet.alert_message import build_progress_summary, build_run_summary
+from surebet.find_arbitrage import (
+    find_opportunities,
+    json_opportunity,
+    latest_quotes,
+    print_opportunities,
+)
 from surebet.opportunity_tracking import (
     close_active,
     opportunity_id,
@@ -33,6 +40,17 @@ from surebet.opportunity_tracking import (
 _ROOT = Path(__file__).resolve().parent
 _PROVIDERS_DIR = _ROOT / "scrap_providers" / "providers"
 _PYTHON = Path(sys.executable)
+
+# What: Provider captures run side by side unless --parallel says otherwise.
+# Business rule: Each capture drives its own browser; more than a few exhaust a
+# home computer's memory, which makes pages time out.
+# Units: Count of providers.
+DEFAULT_PARALLEL = 4
+
+# What: Providers scheduled after fast providers.
+# Business rule: The longest captures are scheduled after fast providers.
+# Format: Provider package names, slowest first.
+SLOWEST_PROVIDERS = ("betfair", "codere", "betsson", "bwin", "winamax", "sportium", "luckia", "olybet")
 
 
 def provider_names() -> list[str]:
@@ -69,14 +87,38 @@ def run_provider(provider: str) -> tuple[str, int, str]:
     """
     command = [str(_PYTHON), "-m", f"scrap_providers.providers.{provider}"]
     print(f"[{provider}] starting live capture", flush=True)
+    started = time.monotonic()
     result = subprocess.run(
         command,
         cwd=_ROOT,
     )
+    print(f"[{provider}] took {(time.monotonic() - started) / 60:.1f} min", flush=True)
     return provider, result.returncode, ""
 
 
-def run_providers(providers: list[str], parallel: int) -> dict[str, tuple[int, str]]:
+def slowest_last(providers: list[str]) -> list[str]:
+    """
+    Order providers so the slowest captures start last.
+
+    Parameters
+    ----------
+    providers : list[str]
+        Provider package names.
+
+    Returns
+    -------
+    list[str]
+        Fast providers, then the slowest providers.
+    """
+    ranks = {name: rank for rank, name in enumerate(SLOWEST_PROVIDERS)}
+    return sorted(providers, key=lambda name: (name in SLOWEST_PROVIDERS, ranks.get(name, len(ranks))))
+
+
+def run_providers(
+    providers: list[str],
+    parallel: int,
+    on_progress: Callable[[list[str]], None] | None = None,
+) -> dict[str, tuple[int, str]]:
     """
     Run provider captures with bounded parallelism.
 
@@ -86,6 +128,9 @@ def run_providers(providers: list[str], parallel: int) -> dict[str, tuple[int, s
         Provider package names.
     parallel : int
         Maximum provider captures running concurrently.
+    on_progress : Callable[[list[str]], None] or None
+        Called with the providers finished so far after each capture except the
+        last. The other captures keep running meanwhile.
 
     Returns
     -------
@@ -96,13 +141,15 @@ def run_providers(providers: list[str], parallel: int) -> dict[str, tuple[int, s
     with ThreadPoolExecutor(max_workers=parallel) as executor:
         futures = {
             executor.submit(run_provider, provider): provider
-            for provider in providers
+            for provider in slowest_last(providers)
         }
         for future in as_completed(futures):
             provider = futures[future]
             _, exit_code, output = provider_future_result(future)
             results[provider] = (exit_code, output)
             print(f"[{provider}] exit={exit_code}")
+            if on_progress is not None and len(results) < len(providers):
+                on_progress(list(results))
     return results
 
 
@@ -260,7 +307,7 @@ def monitor_opportunities(
             if not providers:
                 break
             print("Recapturing involved providers: " + ", ".join(providers))
-            run_capture_stage(providers, len(providers))
+            run_capture_stage(providers, DEFAULT_PARALLEL)
             observed = filtered_candidates(scan_arbitrage(data_dir))
             observed = [item for item in observed if opportunity_id(item) in active_ids]
             state = update_tracking(tracking_file, observed, allowed_ids=active_ids)
@@ -295,7 +342,7 @@ def select_run_mode() -> tuple[bool, bool]:
         print("Please enter 1 or 2.")
 
 
-def resolve_parallel(args: argparse.Namespace, provider_count: int) -> int | None:
+def resolve_parallel(args: argparse.Namespace) -> int | None:
     """
     Resolve requested provider parallelism or report invalid input.
 
@@ -303,22 +350,23 @@ def resolve_parallel(args: argparse.Namespace, provider_count: int) -> int | Non
     ----------
     args : argparse.Namespace
         Parsed command-line arguments.
-    provider_count : int
-        Number of discovered providers.
 
     Returns
     -------
     int or None
         Valid worker count, or None when the request is invalid.
     """
-    parallel = max(1, provider_count) if args.parallel is None else args.parallel
-    if parallel < 1:
+    if args.parallel < 1:
         print("--parallel must be at least 1", file=sys.stderr)
         return None
-    return parallel
+    return args.parallel
 
 
-def run_capture_stage(providers: list[str], parallel: int) -> list[str]:
+def run_capture_stage(
+    providers: list[str],
+    parallel: int,
+    on_progress: Callable[[list[str]], None] | None = None,
+) -> list[str]:
     """
     Run provider captures and report failures.
 
@@ -328,6 +376,9 @@ def run_capture_stage(providers: list[str], parallel: int) -> list[str]:
         Provider package names.
     parallel : int
         Maximum provider captures running concurrently.
+    on_progress : Callable[[list[str]], None] or None
+        Called with the providers finished so far after each capture except the
+        last.
 
     Returns
     -------
@@ -336,36 +387,66 @@ def run_capture_stage(providers: list[str], parallel: int) -> list[str]:
     """
     print(f"Running {len(providers)} providers with parallelism={parallel}")
     print("Live provider captures remain enabled; Chromium will be launched by providers.")
-    results = run_providers(providers, parallel)
+    results = run_providers(providers, parallel, on_progress)
     failed = sorted(name for name, (code, _) in results.items() if code != 0)
     if failed:
         print("Provider failures/timeouts: " + ", ".join(failed))
     return failed
 
 
-def notify_run(opportunities: list[dict], failed: list[str]) -> None:
+def notify(blocks: list[str]) -> None:
     """
-    Send the finished run's summary to Telegram.
+    Send a run summary to Telegram.
 
     Parameters
     ----------
-    opportunities : list[dict]
-        JSON-safe opportunity records.
-    failed : list[str]
-        Providers whose capture failed in this run.
+    blocks : list[str]
+        Text blocks to send.
 
     Note
     ----
     A notification failure is printed but never fails the run itself.
     """
     try:
-        send_blocks(
-            load_config(),
-            build_run_summary(opportunities, failed, datetime.now().astimezone()),
-        )
+        send_blocks(load_config(), blocks)
         print("Telegram message sent.")
     except TelegramError as error:
         print(f"Telegram message not sent: {error}", file=sys.stderr)
+
+
+def report_progress(
+    data_dir: Path, finished: list[str], total: int, telegram: bool
+) -> None:
+    """
+    Scan the finished providers and report the opportunities found so far.
+
+    Parameters
+    ----------
+    data_dir : Path
+        Quote and raw capture root.
+    finished : list[str]
+        Providers whose capture has ended.
+    total : int
+        Number of providers in the run.
+    telegram : bool
+        Whether to send the opportunities to Telegram.
+
+    Note
+    ----
+    A scan failure is printed but never stops the captures. Nothing is sent
+    while there are no opportunities.
+    """
+    try:
+        found = find_opportunities(latest_quotes(data_dir, finished))
+    except (OSError, ValueError, ArithmeticError) as error:
+        print(f"Partial arbitrage scan failed: {error}", file=sys.stderr)
+        return
+    print(f"Partial arbitrage scan, {len(finished)}/{total} providers finished:")
+    print_opportunities(found)
+    candidates = filtered_candidates([json_opportunity(item) for item in found])
+    if telegram and candidates:
+        now = datetime.now().astimezone()
+        notify(build_progress_summary(candidates, len(finished), total, now))
 
 
 def clear_capture_directory(directory: Path) -> None:
@@ -419,8 +500,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--parallel",
         type=int,
-        default=None,
-        help="Maximum provider captures running concurrently; default is all providers.",
+        default=DEFAULT_PARALLEL,
+        help=f"Maximum provider captures running concurrently; default is {DEFAULT_PARALLEL}.",
     )
     parser.add_argument("--data-dir", type=Path, default=_ROOT / "scrap_providers" / "data")
     parser.add_argument("--skip-captures", action="store_true")
@@ -428,7 +509,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-telegram",
         action="store_true",
-        help="Do not send the run summary to Telegram.",
+        help="Do not send opportunities or the run summary to Telegram.",
     )
     parser.add_argument(
         "--monitor",
@@ -478,7 +559,13 @@ def run_requested_stages(
     failed: list[str] = []
     if not skip_captures:
         clear_capture_data(args.data_dir)
-        failed = run_capture_stage(providers, parallel)
+        on_progress = None
+        if not skip_arbitrage:
+            def on_progress(finished: list[str]) -> None:
+                report_progress(
+                    args.data_dir, finished, len(providers), not args.no_telegram
+                )
+        failed = run_capture_stage(providers, parallel, on_progress)
     if not skip_arbitrage:
         status = run_arbitrage(args.data_dir)
         if status != 0:
@@ -486,7 +573,7 @@ def run_requested_stages(
         candidates = filtered_candidates(scan_arbitrage(args.data_dir))
         update_tracking(args.tracking_file, candidates)
         if not args.no_telegram:
-            notify_run(candidates, failed)
+            notify(build_run_summary(candidates, failed, datetime.now().astimezone()))
         if args.monitor:
             if candidates:
                 monitor_opportunities(
@@ -516,7 +603,7 @@ def main() -> int:
         print("--monitor-interval must be greater than 0", file=sys.stderr)
         return 2
     providers = provider_names()
-    parallel = resolve_parallel(args, len(providers))
+    parallel = resolve_parallel(args)
     if parallel is None:
         return 2
     try:

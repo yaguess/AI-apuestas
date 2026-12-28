@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from run_all import (
+    DEFAULT_PARALLEL,
     filtered_candidates,
     opportunity_providers,
     provider_names,
@@ -147,7 +148,7 @@ def recheck(tracked: dict[str, dict], data_dir: Path, tracking_file: Path) -> Ch
     """
     started = datetime.now(timezone.utc).replace(microsecond=0)
     providers = opportunity_providers(list(tracked.values()), set(provider_names()))
-    failed = run_capture_stage(providers, max(1, len(providers)))
+    failed = run_capture_stage(providers, DEFAULT_PARALLEL)
     result = classify(tracked, fresh_opportunities(data_dir, started), set(failed))
     update_tracking(
         tracking_file,

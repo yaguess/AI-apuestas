@@ -13,6 +13,60 @@ arbitrage ("surebet") sizing module.
 | `build_scraper_excalidraw.py` | Generates the Excalidraw architecture diagrams. |
 | `*.excalidraw`, `*.svg`, `plan.html` | Design/planning artifacts. |
 
+## Markets
+
+We are only interested in two match-result markets:
+
+- **1X2**: three-way result (home, draw, away).
+- **Moneyline**: two-way result (home, away), for sports without a draw.
+
+All other markets, such as totals, handicaps, and player props, are out of scope.
+
+## Sports
+
+We are interested in these sports, the union of those selected across all providers:
+
+- American football
+- Australian football
+- Badminton
+- Bandy
+- Baseball
+- Basketball
+- Beach volleyball
+- Billiards
+- Bowling
+- Boxing
+- Chess
+- Combat sports (other)
+- Cricket
+- Curling
+- Darts
+- Disc golf
+- Esports
+- Floorball
+- Football
+- Futsal
+- Gaelic football
+- Golf
+- Handball
+- Hockey
+- Hurling
+- Ice hockey
+- Lacrosse
+- MMA
+- Padel
+- Pelota
+- Pro wrestling (WWE)
+- Rugby league
+- Rugby union
+- Snooker
+- Squash
+- Table tennis
+- Tennis
+- Volleyball
+- Water polo
+- Wrestling
+
 ## Scope and ethics
 
 Read-only prototypes over **public** odds pages. No login, betting, account
@@ -51,9 +105,10 @@ From the repository root, using the project virtual environment:
 & .\.venv\Scripts\python.exe -m unittest discover -s scrap_providers\tests -v
 ```
 
-Provider captures all run concurrently by default (the worker count equals the
-number of discovered providers). Use `--parallel N` to set a lower limit. The
-arbitrage scan starts after every provider capture has finished.
+Four provider captures run at a time by default, starting with the slowest. Use
+`--parallel N` to change the limit; each capture needs memory for a browser. The
+arbitrage scan runs each time a provider finishes, using the providers finished so
+far, and once more at the end with all of them.
 
 Choosing the interactive “Rerun providers, then calculate arbitrage” mode empties
 `scrap_providers/data/raw/` and `scrap_providers/data/quotes/` before starting
@@ -76,10 +131,17 @@ provider-only runs in scripts or other non-interactive sessions.
 
 ## Telegram messages
 
-Every run that reaches the arbitrage scan ends by sending a summary to Telegram:
-opportunities with the amount to bet on each outcome per 100 €, the guaranteed
+While providers are being captured, each partial scan that finds opportunities
+sends all the current ones to Telegram, so an opportunity is repeated until the run
+ends or it disappears. Every run that reaches the final scan ends with a summary:
+opportunities with their league and start time, the amount to bet on each outcome per 100 €, the guaranteed
 return with those bets, the age of their odds, and providers that failed. Bets
 use at most one decimal, so the return can be slightly below the gross margin.
+Opportunities that make no profit with those bets are discarded by the scanner.
+Each bet links to the match page on Betsson, Sportium, and OlyBet, and to the site's
+general page elsewhere. Amounts are not filled in on the site; type them in.
+A warning lists each site's league and time when their start times differ by more
+than 30 minutes, because the odds may belong to different matches.
 
 1. In Telegram, send `/newbot` to `@BotFather` and copy the token.
 2. Copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`.

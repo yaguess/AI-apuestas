@@ -21,6 +21,7 @@ has already started, because the quotes describe pre-match prices only.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -32,7 +33,8 @@ from ...common_functions.constants import (
     MARKET_MONEYLINE,
 )
 from ...common_functions.models import Quote
-from .errors import LeovegasParseError
+from ...common_functions.sports import is_sport_of_interest
+from .errors import LeovegasError, LeovegasParseError
 from .storage import PROVIDER, append_quotes
 
 # What: Timezone the provider's kickoff labels are rendered in.
@@ -133,9 +135,22 @@ PRE_MATCH_STATE = "NOT_STARTED"
 
 # What: Period the provider reports for the full-match offer.
 # Business rule: The same offer type can be published per period, and only the
-# full-match period describes the result of the fixture.
+# full-match period describes the result of the fixture. A result that counts
+# overtime extends this code, as in ``FULL_TIME_OVERTIME``.
 # Format: Uppercase platform period code.
 FULL_TIME_PERIOD = "FULL_TIME"
+
+# What: Criterion labels of match offers that are not the full-match result.
+# Business rule: Many sports publish their result without a period code, so a
+# part of the match, a draw-no-bet, a qualification, or a whole series can only
+# be told apart by the provider's own English criterion label.
+# Format: Case-insensitive pattern searched in the English label.
+OTHER_RESULT_LABEL = re.compile(
+    r"\b(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|half|quarter"
+    r"|(?:set|period|map|game|frame|leg|round|innings?)\s+\d+"
+    r"|draw no bet|rest of|series|qualify|advance|trophy)\b",
+    re.IGNORECASE,
+)
 
 # What: Divisor turning a provider price into decimal odds.
 # Business rule: The platform publishes prices as thousandths of the decimal
@@ -181,6 +196,16 @@ SPORT_BY_CODE = {
     "SPORTS_ENTERTAINMENT": "wwe_pro_wrestling",
     "OLYMPIC_GAMES": "olympic_games",
     "ESPORTS": "esports",
+}
+
+# What: Root breadcrumb key to normalized sport identifier.
+# Business rule: The platform reports some codes that name a game, such as
+# ``DOTA``, rather than a sport, so an unmapped code is resolved from the
+# breadcrumb. Only keys that differ from the shared identifier are listed.
+# Format: Dict of lowercase breadcrumb key to lowercase sport slug.
+SPORT_BY_PATH_KEY = {
+    "australian_rules": "australian_football",
+    "ufc_mma": "mma",
 }
 
 # What: Spanish weekday abbreviations indexed by ``datetime.weekday``.
@@ -269,7 +294,7 @@ class _CaptureContext(NamedTuple):
     raw_file: str
 
 
-def resolve_sport(sport_code: str) -> str:
+def resolve_sport(sport_code: str, path_key: str = "") -> str:
     """
     Map a LeoVegas sport code to a stable sport identifier.
 
@@ -277,11 +302,13 @@ def resolve_sport(sport_code: str) -> str:
     ----------
     sport_code : str
         Platform sport code, such as ``FOOTBALL``.
+    path_key : str
+        Root breadcrumb key of the event, used when the code is not mapped.
 
     Returns
     -------
     str
-        Stable sport identifier, or a slug derived from the code.
+        Stable sport identifier, or a slug derived from the key or the code.
 
     Note
     ----
@@ -291,7 +318,29 @@ def resolve_sport(sport_code: str) -> str:
     code = _clean_text(sport_code).upper()
     if code in SPORT_BY_CODE:
         return SPORT_BY_CODE[code]
-    return _slugify(code.lower())
+    key = _clean_text(path_key).lower()
+    return SPORT_BY_PATH_KEY.get(key) or _slugify(key or code.lower())
+
+
+def _event_sport(event: dict[str, Any]) -> str:
+    """
+    Read the normalized sport of an event.
+
+    Parameters
+    ----------
+    event : dict[str, Any]
+        One captured event document.
+
+    Returns
+    -------
+    str
+        Stable sport identifier.
+    """
+    path = event.get("path") or [{}]
+    # The platform files virtual football below real football, with its sport code.
+    if any(part.get("termKey") == "esports_football" for part in path):
+        return "esports_football"
+    return resolve_sport(event.get("sport"), path[0].get("termKey"))
 
 
 def parse_captured_events(
@@ -468,7 +517,7 @@ def _event_entries(document: Any) -> list[Any]:
 
 def _event_quotes(entry: Any, capture: _CaptureContext) -> list[Quote]:
     """
-    Build the quotes of one event's full-match result market.
+    Build the quotes of one event's full-match result markets.
 
     Parameters
     ----------
@@ -480,8 +529,9 @@ def _event_quotes(entry: Any, capture: _CaptureContext) -> list[Quote]:
     Returns
     -------
     list[Quote]
-        Quotes for the event's result market, or an empty list when the event is
-        not a pre-match head-to-head fixture or offers no fully priced result.
+        Quotes for the event's result markets, or an empty list when the event
+        is not a pre-match head-to-head fixture of a sport in scope or offers no
+        fully priced result.
 
     Raises
     ------
@@ -494,16 +544,18 @@ def _event_quotes(entry: Any, capture: _CaptureContext) -> list[Quote]:
     offer no result market and are therefore skipped rather than reported.
     """
     event = _pre_match_event(entry)
-    if event is None:
+    if event is None or not is_sport_of_interest(_event_sport(event)):
         return []
     participants = _participants(event)
     if participants is None:
         return []
     home_team, away_team = participants
-    offer = _result_offer(entry, home_team, away_team)
-    if offer is None:
-        return []
-    return _market_quotes(offer, _event_context(event, home_team, away_team, capture))
+    context = _event_context(event, home_team, away_team, capture)
+    return [
+        quote
+        for offer in _result_offers(entry, home_team, away_team)
+        for quote in _market_quotes(offer, context)
+    ]
 
 
 def _pre_match_event(entry: Any) -> dict[str, Any] | None:
@@ -558,7 +610,7 @@ def _event_context(
         Sport, competition, participants, kickoff, and provenance of the event.
     """
     return _EventContext(
-        sport=resolve_sport(event.get("sport")),
+        sport=_event_sport(event),
         competition=_competition(event),
         event_name=f"{home_team}{EVENT_NAME_SEPARATOR}{away_team}",
         home_team=home_team,
@@ -595,13 +647,13 @@ def _participants(event: dict[str, Any]) -> tuple[str, str] | None:
     return names[0], names[1]
 
 
-def _result_offer(
+def _result_offers(
     entry: dict[str, Any],
     home_team: str,
     away_team: str,
-) -> dict[str, Any] | None:
+) -> list[dict[str, Any]]:
     """
-    Select the full-match result offer of an event.
+    Select the full-match result offers of an event.
 
     Parameters
     ----------
@@ -614,25 +666,27 @@ def _result_offer(
 
     Returns
     -------
-    dict[str, Any] or None
-        The result offer covering the whole match, or None when the event offers
-        none that is fully priced.
+    list[dict[str, Any]]
+        At most one three-way and one two-way result offer covering the whole
+        match, or an empty list when the event offers none fully priced.
 
     Note
     ----
     The offer type alone is not trusted: every candidate is verified as the
-    full-match result of the two participants. When several qualify, the
-    full-match period wins, and a three-way result wins over a two-way one.
+    full-match result of the two participants. A match can price both a
+    three-way and a two-way result; when several of one kind qualify, the offer
+    declared for the full-match period wins.
     """
     candidates = [
         offer
         for offer in entry.get("betOffers") or []
         if _is_result_offer(offer, home_team, away_team)
     ]
-    if not candidates:
-        return None
     candidates.sort(key=_offer_priority)
-    return candidates[0]
+    offers: dict[int, dict[str, Any]] = {}
+    for offer in candidates:
+        offers.setdefault(len(offer["outcomes"]), offer)
+    return list(offers.values())
 
 
 def _offer_priority(offer: dict[str, Any]) -> tuple[int, int]:
@@ -654,6 +708,28 @@ def _offer_priority(offer: dict[str, Any]) -> tuple[int, int]:
     return (0 if lifetime == FULL_TIME_PERIOD else 1, -len(offer.get("outcomes") or []))
 
 
+def _covers_full_match(offer: dict[str, Any]) -> bool:
+    """
+    Report whether an offer settles on the result of the whole match.
+
+    Parameters
+    ----------
+    offer : dict[str, Any]
+        One captured offer.
+
+    Returns
+    -------
+    bool
+        True when the declared period, if any, is the full match with or without
+        overtime, and the criterion label names no other result.
+    """
+    criterion = offer.get("criterion") or {}
+    lifetime = _clean_text(criterion.get("lifetime")).upper()
+    if lifetime and not lifetime.startswith(FULL_TIME_PERIOD):
+        return False
+    return not OTHER_RESULT_LABEL.search(_clean_text(criterion.get("englishLabel")))
+
+
 def _is_result_offer(offer: Any, home_team: str, away_team: str) -> bool:
     """
     Report whether an offer is a fully priced match result.
@@ -670,11 +746,13 @@ def _is_result_offer(offer: Any, home_team: str, away_team: str) -> bool:
     Returns
     -------
     bool
-        True when the offer is declared as a match offer, prices two or three
+        True when the offer is declared as a full-match offer, prices two or three
         outcomes that name the two participants, and carries a draw only when it
         has three outcomes.
     """
     if not isinstance(offer, dict) or _offer_type_id(offer) != RESULT_OFFER_TYPE_ID:
+        return False
+    if not _covers_full_match(offer):
         return False
     outcomes = _priced_outcomes(offer)
     if outcomes is None or not _has_result_types(outcomes):

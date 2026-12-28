@@ -18,6 +18,7 @@ from pathlib import Path
 from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import CodereError
 from .parser import (
@@ -275,7 +276,9 @@ def _capture_html(
         If the coupon cannot be opened or renders no event row.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless, channel=BROWSER_CHANNEL)
+        browser = playwright.chromium.launch(
+            headless=headless, channel=BROWSER_CHANNEL, args=IMAGE_FREE_ARGUMENTS
+        )
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,

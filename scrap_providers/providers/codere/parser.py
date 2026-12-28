@@ -34,6 +34,7 @@ from ...common_functions.constants import (
     SELECTIONS_2WAY,
 )
 from ...common_functions.models import Quote
+from ...common_functions.sports import is_sport_of_interest
 from .errors import CodereError, CodereParseError
 from .storage import PROVIDER, append_quotes
 
@@ -88,9 +89,10 @@ SPORT_ICON_SELECTOR = "img.most-wanted-league__icon"
 
 # What: Pattern of a sport icon URL.
 # Business rule: The file name embeds the provider sport handle, which is the
-# most specific sport signal a card carries.
+# most specific sport signal a card carries. A handle may be hyphenated, such as
+# ``table-tennis``; missing it would file the card under the page's sport.
 # Format: Regular expression with the named group handle.
-SPORT_ICON_PATTERN = re.compile(r"icon-(?P<handle>[a-z0-9_]+)-color\.svg")
+SPORT_ICON_PATTERN = re.compile(r"icon-(?P<handle>[a-z0-9_-]+)-color\.svg")
 
 # What: CSS selector for the participant names of a card.
 # Business rule: A result market needs exactly two named participants, and the
@@ -287,14 +289,16 @@ def resolve_sport(handle: str) -> str:
     Note
     ----
     Unknown handles become a slug rather than a bare ``unknown``, so a new sport
-    stays distinguishable instead of hiding among the rest.
+    stays distinguishable instead of hiding among the rest. The slug uses
+    underscores, as every normalized sport identifier does, so a handle such as
+    ``rugby-league`` matches the sport the other providers report.
     """
     name = _clean_text(handle).lower()
     if not name:
         return "unknown"
     if name in SPORT_BY_HANDLE:
         return SPORT_BY_HANDLE[name]
-    return "-".join(part for part in name.replace("/", " ").split() if part) or "unknown"
+    return "_".join(re.split(r"[\s/_-]+", name)).strip("_") or "unknown"
 
 
 def _clean_text(value: str | None) -> str:
@@ -751,22 +755,30 @@ def _group_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for every pre-match event in the group.
+        Quotes for every pre-match event in the group whose sport is in scope.
 
     Raises
     ------
     CodereParseError
         If a card does not name exactly two participants.
+
+    Note
+    ----
+    A card of a sport the project does not follow is skipped before it is read,
+    so a race or an awards card cannot fail the capture over its participants.
     """
     fallback_sport = resolve_sport(_clean_text(wrapper.get(SPORT_ATTRIBUTE)))
     competition = _group_competition(wrapper)
     source_url = _clean_text(wrapper.get(SOURCE_ATTRIBUTE)) or default_source
     quotes: list[Quote] = []
     for card in wrapper.select(EVENT_SELECTOR):
+        sport = _card_sport(card, fallback_sport)
+        if not is_sport_of_interest(sport):
+            continue
         quotes.extend(
             _event_quotes(
                 card,
-                sport=_card_sport(card, fallback_sport),
+                sport=sport,
                 competition=competition,
                 source_url=source_url,
                 captured_at=captured_at,
@@ -827,7 +839,8 @@ def parse_captured_events(
     if not quotes:
         raise CodereParseError(
             "No result-market quotes found. The capture may be empty, contain "
-            "only in-play events, or use markets this parser does not model."
+            "only in-play events or sports out of scope, or use markets this "
+            "parser does not model."
         )
     return _deduplicate(quotes)
 

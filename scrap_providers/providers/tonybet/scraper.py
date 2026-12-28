@@ -25,6 +25,7 @@ from playwright.sync_api import BrowserContext, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import TonybetError
 from .storage import save_raw_json
@@ -390,7 +391,7 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
         If the landing coupon cannot be opened or no sport requests events.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,

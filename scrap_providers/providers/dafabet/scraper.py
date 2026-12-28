@@ -23,6 +23,7 @@ from playwright.sync_api import BrowserContext, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import DafabetError
 from .storage import save_raw_json
@@ -50,6 +51,12 @@ EVENTS_PATH = "/dsb/xapi/rest/events"
 # Format: Query fragment including its parameter name.
 PRE_MATCH_MARKER = "periodType=PRE_MATCH"
 
+# What: Pattern of the sport an event request asks for.
+# Business rule: Each payload is filed under the sport its own request names, so
+# prices that arrive late are never recorded under another sport.
+# Format: Regular expression whose first group is the provider sport id.
+REQUESTED_SPORT_PATTERN = re.compile(r"[?&]eventPathIds=(?P<sport_id>\d+)(?:&|$)")
+
 # What: Pattern of a sport navigation route.
 # Business rule: The provider's sport routes are the only way to learn each
 # sport's own endpoint parameters, so they are discovered from the page.
@@ -67,17 +74,46 @@ CAPTURE_CONTEXT_SETTINGS = {"locale": "es-ES", "timezone_id": "Europe/Madrid"}
 # Format: Dict with the pixel width and height of the page.
 COUPON_VIEWPORT = {"width": 1440, "height": 1200}
 
-# What: Settling time after a coupon page opens.
-# Business rule: The SPA requests its prices after the shell renders, so the
-# capture waits once per route instead of polling the endpoint.
+# What: Longest wait for a coupon page to request its prices.
+# Business rule: The SPA requests its prices some seconds after the shell
+# renders; the capture moves on as soon as they arrive, and a sport that never
+# requests any is skipped after this wait.
 # Units: Milliseconds.
-COUPON_SETTLE_MS = 7_000
+COUPON_TIMEOUT_MS = 12_000
 
-# What: Settling time after the first coupon page opens.
-# Business rule: The landing page also resolves consent and navigation before
-# any sport route is discoverable.
+# What: Interval between checks that the prices have arrived.
 # Units: Milliseconds.
-LANDING_SETTLE_MS = 9_000
+COUPON_POLL_MS = 250
+
+# What: Longest wait for the first coupon page to show its sports and prices.
+# Business rule: The landing page also resolves consent and navigation before
+# any sport route is discoverable; the capture moves on as soon as the sport
+# links have settled and the page's own prices have arrived.
+# Units: Milliseconds.
+LANDING_TIMEOUT_MS = 12_000
+
+# What: Consecutive equal, non-zero link counts that mean the navigation settled.
+# Units: Number of polls.
+LANDING_SETTLED_POLLS = 4
+
+# What: Longest wait for the prices of a sport opened inside the running app.
+# Business rule: The app usually answers within a second; a sport that does not
+# is loaded in full instead, so a short wait never loses it.
+# Units: Milliseconds.
+IN_APP_TIMEOUT_MS = 5_000
+
+# What: JavaScript function that follows one of the app's own sport links.
+# Business rule: The app shows the sport without loading again only when its own
+# link is followed; changing the address alone requests no prices.
+# Format: JavaScript arrow function taking an absolute URL and returning whether
+# the link was found.
+FOLLOW_LINK_SCRIPT = """
+(address) => {
+    const link = [...document.querySelectorAll('a')].find(item => item.href === address);
+    if (link) link.click();
+    return Boolean(link);
+}
+"""
 
 # What: JSON key holding the captured events, grouped by provider sport id.
 # Business rule: The parser reads this key, and grouping by sport preserves the
@@ -156,7 +192,7 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
         If the landing coupon cannot be opened or no sport requests events.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,
@@ -193,12 +229,13 @@ def _capture_sports(context: BrowserContext, url: str, timeout_ms: int) -> str:
     """
     page = context.new_page()
     page.set_default_timeout(timeout_ms)
+    payloads: dict[str, str] = {}
+    page.on("response", _record_events_payloads(payloads))
     try:
-        _open_landing(page, url, timeout_ms)
-        links = _sport_links(page)
+        links = _open_landing(page, url, timeout_ms, payloads)
         if not links:
             raise DafabetScrapeError("No public sport routes were discovered")
-        sports = _collect_sports(page, links, timeout_ms)
+        sports = _collect_sports(page, links, timeout_ms, payloads)
     finally:
         page.close()
     if not sports:
@@ -206,9 +243,14 @@ def _capture_sports(context: BrowserContext, url: str, timeout_ms: int) -> str:
     return json.dumps({SPORTS_KEY: sports}, ensure_ascii=False)
 
 
-def _open_landing(page: Page, url: str, timeout_ms: int) -> None:
+def _open_landing(
+    page: Page,
+    url: str,
+    timeout_ms: int,
+    payloads: dict[str, str],
+) -> list[tuple[str, str]]:
     """
-    Open the landing coupon and let its navigation render.
+    Open the landing coupon and wait for its navigation and prices.
 
     Parameters
     ----------
@@ -218,6 +260,13 @@ def _open_landing(page: Page, url: str, timeout_ms: int) -> None:
         Dafabet coupon URL to open.
     timeout_ms : int
         Maximum wait in milliseconds for navigation.
+    payloads : dict[str, str]
+        Event payloads received so far, keyed by provider sport id.
+
+    Returns
+    -------
+    list[tuple[str, str]]
+        Pairs of provider sport id and absolute route URL, in page order.
 
     Raises
     ------
@@ -228,7 +277,15 @@ def _open_landing(page: Page, url: str, timeout_ms: int) -> None:
         page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     except PlaywrightError as exc:
         raise DafabetScrapeError(f"Could not open the Dafabet coupon {url}: {exc}") from exc
-    page.wait_for_timeout(LANDING_SETTLE_MS)
+    links: list[tuple[str, str]] = []
+    waited = settled = 0
+    while waited < LANDING_TIMEOUT_MS and not (payloads and settled >= LANDING_SETTLED_POLLS):
+        page.wait_for_timeout(COUPON_POLL_MS)
+        waited += COUPON_POLL_MS
+        found = _sport_links(page)
+        settled = settled + 1 if found and found == links else 0
+        links = found
+    return links
 
 
 def _sport_links(page: Page) -> list[tuple[str, str]]:
@@ -266,6 +323,7 @@ def _collect_sports(
     page: Page,
     links: list[tuple[str, str]],
     timeout_ms: int,
+    payloads: dict[str, str],
 ) -> dict[str, list[dict]]:
     """
     Capture each sport coupon's pre-match event documents.
@@ -273,11 +331,14 @@ def _collect_sports(
     Parameters
     ----------
     page : Page
-        Page the capture drives.
+        Page the capture drives, already showing the landing coupon.
     links : list[tuple[str, str]]
         Pairs of provider sport id and route URL to visit.
     timeout_ms : int
         Maximum wait in milliseconds for navigation.
+    payloads : dict[str, str]
+        Event payloads received so far, keyed by provider sport id; the page's
+        response listener keeps adding to it.
 
     Returns
     -------
@@ -289,54 +350,100 @@ def _collect_sports(
     A route can be unavailable, time out, or offer no priced market; such a
     coupon is skipped so the remaining sports are still captured.
     """
-    sports: dict[str, list[dict]] = {}
     for sport_id, link in links:
-        events = _sport_events(page, link, timeout_ms)
+        _request_sport(page, sport_id, link, timeout_ms, payloads)
+    sports: dict[str, list[dict]] = {}
+    for sport_id, _link in links:
+        events = _decode_events(payloads.get(sport_id))
         if events:
             sports[sport_id] = events
     return sports
 
 
-def _sport_events(page: Page, link: str, timeout_ms: int) -> list[dict]:
+def _request_sport(
+    page: Page,
+    sport_id: str,
+    link: str,
+    timeout_ms: int,
+    payloads: dict[str, str],
+) -> None:
     """
-    Capture the pre-match event documents one sport coupon requests.
+    Make the app request one sport's prices, unless they already arrived.
 
     Parameters
     ----------
     page : Page
         Page the capture drives.
+    sport_id : str
+        Provider sport id whose prices are wanted.
     link : str
         Sport route URL to open.
     timeout_ms : int
         Maximum wait in milliseconds for navigation.
+    payloads : dict[str, str]
+        Event payloads received so far, keyed by provider sport id.
 
-    Returns
-    -------
-    list[dict]
-        Captured event documents, or an empty list when the coupon cannot be
-        opened, requests no events, or returns a payload that cannot be read.
+    Note
+    ----
+    The sport is opened inside the running app first, which takes about a second
+    instead of the several a full load needs. The full load remains the fallback.
     """
-    payload = {}
-    listener = _record_events_payload(payload)
-    page.on("response", listener)
+    if sport_id in payloads:
+        return
+    try:
+        if page.evaluate(FOLLOW_LINK_SCRIPT, link) and _await_payload(
+            page, sport_id, payloads, IN_APP_TIMEOUT_MS
+        ):
+            return
+    except PlaywrightError:
+        pass
     try:
         page.goto(link, wait_until="domcontentloaded", timeout=timeout_ms)
-        page.wait_for_timeout(COUPON_SETTLE_MS)
+        _await_payload(page, sport_id, payloads, COUPON_TIMEOUT_MS)
     except PlaywrightError:
-        return []
-    finally:
-        page.remove_listener("response", listener)
-    return _decode_events(payload.get("body"))
+        return
 
 
-def _record_events_payload(holder: dict) -> Callable[[Any], None]:
+def _await_payload(
+    page: Page,
+    sport_id: str,
+    payloads: dict[str, str],
+    limit_ms: int,
+) -> bool:
     """
-    Build a response listener that keeps the first pre-match event payload.
+    Wait until one sport's prices have arrived.
 
     Parameters
     ----------
-    holder : dict
-        Mutable mapping the listener stores the payload in.
+    page : Page
+        Page the capture drives.
+    sport_id : str
+        Provider sport id whose prices are wanted.
+    payloads : dict[str, str]
+        Event payloads received so far, keyed by provider sport id.
+    limit_ms : int
+        Longest wait in milliseconds.
+
+    Returns
+    -------
+    bool
+        True when the prices arrived within the limit.
+    """
+    waited = 0
+    while sport_id not in payloads and waited < limit_ms:
+        page.wait_for_timeout(COUPON_POLL_MS)
+        waited += COUPON_POLL_MS
+    return sport_id in payloads
+
+
+def _record_events_payloads(payloads: dict[str, str]) -> Callable[[Any], None]:
+    """
+    Build a response listener that keeps each sport's first pre-match payload.
+
+    Parameters
+    ----------
+    payloads : dict[str, str]
+        Mapping of provider sport id to payload text the listener adds to.
 
     Returns
     -------
@@ -345,13 +452,14 @@ def _record_events_payload(holder: dict) -> Callable[[Any], None]:
 
     Note
     ----
-    Only the first payload per route is kept: a coupon refreshes its prices, and
-    a later refresh would describe the same events.
+    Only the first payload per sport is kept: a coupon refreshes its prices, and
+    a later refresh would describe the same events. A refused request is not
+    kept, so its sport is still loaded in full.
     """
 
     def listener(response: Any) -> None:
         """
-        Keep the first pre-match event payload the coupon requests.
+        Keep a response when it is a sport's first pre-match event payload.
 
         Parameters
         ----------
@@ -360,12 +468,14 @@ def _record_events_payload(holder: dict) -> Callable[[Any], None]:
         """
         if EVENTS_PATH not in response.url or PRE_MATCH_MARKER not in response.url:
             return
-        if "body" in holder:
+        requested = REQUESTED_SPORT_PATTERN.search(response.url)
+        if requested is None or requested.group("sport_id") in payloads or not response.ok:
             return
         try:
-            holder["body"] = response.text()
+            body = response.text()
         except Exception:
             return
+        payloads.setdefault(requested.group("sport_id"), body)
 
     return listener
 

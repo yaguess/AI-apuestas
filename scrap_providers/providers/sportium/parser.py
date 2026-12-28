@@ -27,12 +27,15 @@ from typing import Any, Callable, NamedTuple
 from bs4 import BeautifulSoup, Tag
 
 from ...common_functions.constants import (
+    ROW_LINK_SELECTOR,
     MARKET_1X2,
     MARKET_MONEYLINE,
     SELECTIONS_1X2,
     SELECTIONS_2WAY,
 )
+from ...common_functions.links import event_page_url
 from ...common_functions.models import Quote
+from ...common_functions.sports import is_sport_of_interest
 from .errors import SportiumError, SportiumParseError
 from .storage import PROVIDER, append_quotes
 
@@ -128,14 +131,12 @@ DATE_LABEL_PATTERN = re.compile(r"^(?P<label>[^,]+),\s*(?P<time>\d{1,2}:\d{2})$"
 # Format: Regular expression matched against the trimmed price text.
 UNAVAILABLE_PRICE_PATTERN = re.compile(r"^[-\u2013\u2014]+$")
 
-# What: Sports whose coupon renders the result market with a three-way shape.
-# Business rule: Only a three-way result is labelled 1X2; every other sport
-# settles on a two-way result, so the sport decides which market is the result
-# when a coupon exposes both shapes.
+# What: Sports whose only accepted result market is the three-way one.
+# Business rule: A match of these sports can end in a draw, so a two-way card is
+# a draw-no-bet or a qualification price, not the match result. Every other sport
+# may price the three-way result, the two-way winner, or both.
 # Format: Frozenset of normalized sport identifiers.
-THREE_WAY_RESULT_SPORTS = frozenset(
-    {"football", "futsal", "handball", "esports", "esports_football"}
-)
+THREE_WAY_RESULT_SPORTS = frozenset({"football", "futsal", "handball", "esports_football"})
 
 # What: Market codes whose header prints a line value beside each selection.
 # Business rule: A handicap or total needs a line the schema does not model, so
@@ -198,6 +199,8 @@ class EventContext(NamedTuple):
         UTC capture timestamp.
     raw_file : str
         Source capture path.
+    event_url : str or None
+        Provider page of the match, when the row links to it.
 
     Note
     ----
@@ -215,6 +218,7 @@ class EventContext(NamedTuple):
     source_url: str
     captured_at: datetime
     raw_file: str
+    event_url: str | None
 
 
 def resolve_sport(slug: str) -> str:
@@ -347,44 +351,46 @@ def _is_lined_market(market: Tag) -> bool:
     return _market_type(market) in LINED_MARKET_TYPES or bool(market.select(LINE_SELECTOR))
 
 
-def _result_market(event: Tag, sport: str) -> Tag | None:
+def _result_markets(event: Tag, sport: str) -> list[Tag]:
     """
-    Pick the result market from an event card.
+    Pick the result markets from an event card.
 
     Parameters
     ----------
     event : bs4.element.Tag
         Event card to inspect.
     sport : str
-        Normalized sport identifier, which decides the result market's shape.
+        Normalized sport identifier, which decides the shapes accepted.
 
     Returns
     -------
-    Tag or None
-        Result market card, or None when the event exposes no result market.
+    list[Tag]
+        First three-way and first two-way result card, empty when the event
+        exposes no result market.
 
     Note
     ----
-    The result has to be the right *shape* for the sport, not merely the first
-    recognized code: a basketball coupon lists ``FHOT`` before ``H2HT``, and
-    taking the first match would publish a handicap as the moneyline. The sport
-    decides whether a three-way or a two-way card is the result, and a card
-    carrying a line is never one.
+    A recognized code is not enough: a basketball coupon lists ``FHOT`` before
+    ``H2HT``, and taking the first match would publish a handicap as the
+    moneyline, so a card carrying a line is never a result. A two-way card is
+    also rejected in a sport whose result is always three-way.
     """
     markets = _markets_by_type(event)
-    wanted = len(SELECTIONS_1X2) if _is_three_way_sport(sport) else len(SELECTIONS_2WAY)
+    results: dict[str, Tag] = {}
     for code in RESULT_MARKET_TYPES:
         market = markets.get(code)
         if market is None or _is_lined_market(market):
             continue
-        if len(market.select(SELECTION_SELECTOR)) == wanted:
-            return market
-    return None
+        shape = _market_shape(market)
+        if shape is None or (shape[0] == MARKET_MONEYLINE and _is_three_way_sport(sport)):
+            continue
+        results.setdefault(shape[0], market)
+    return list(results.values())
 
 
 def _is_three_way_sport(sport: str) -> bool:
     """
-    Tell whether a sport's result market has three outcomes.
+    Tell whether a sport's only result market has three outcomes.
 
     Parameters
     ----------
@@ -394,7 +400,7 @@ def _is_three_way_sport(sport: str) -> bool:
     Returns
     -------
     bool
-        True when the sport settles on home, draw, and away.
+        True when the sport settles only on home, draw, and away.
     """
     return sport in THREE_WAY_RESULT_SPORTS
 
@@ -562,6 +568,7 @@ def _event_context(
     home, away = participants
     if not home or not away:
         raise SportiumParseError("An event contains an empty participant name")
+    link = event.select_one(ROW_LINK_SELECTOR)
     return EventContext(
         sport=sport,
         competition=competition,
@@ -573,6 +580,7 @@ def _event_context(
         source_url=source_url,
         captured_at=captured_at,
         raw_file=raw_file,
+        event_url=event_page_url(source_url, link.get("href") if link else None),
     )
 
 
@@ -619,6 +627,7 @@ def _build_quotes(
             source_url=context.source_url,
             captured_at=context.captured_at,
             raw_file=context.raw_file,
+            event_url=context.event_url,
         )
         for (selection, label), odds in zip(selections, prices, strict=True)
     ]
@@ -627,39 +636,38 @@ def _build_quotes(
 def _result_selections(
     event: Tag,
     sport: str,
-) -> tuple[str, tuple[tuple[str, str], ...], list[Decimal]] | None:
+) -> list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]]:
     """
-    Read the priced result market of an event card.
+    Read the priced result markets of an event card.
 
     Parameters
     ----------
     event : bs4.element.Tag
         Event card to read.
     sport : str
-        Normalized sport identifier, which decides the result market's shape.
+        Normalized sport identifier, which decides the shapes accepted.
 
     Returns
     -------
-    tuple[str, tuple[tuple[str, str], ...], list[Decimal]] or None
-        Market identifier, its selections, and one price per selection, or None
-        when the event has no complete result market.
+    list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]]
+        Market identifier, its selections, and one price per selection, at most
+        once per market and empty when the event has no complete result market.
 
     Note
     ----
     A market is complete when the number of usable prices matches the number of
     selections it renders; anything else would misalign price with selection.
     """
-    market = _result_market(event, sport)
-    if market is None:
-        return None
-    shape = _market_shape(market)
-    if shape is None:
-        return None
-    market_name, selections = shape
-    prices = _selection_prices(market)
-    if len(prices) != len(selections):
-        return None
-    return market_name, selections, prices
+    results: list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]] = []
+    for market in _result_markets(event, sport):
+        shape = _market_shape(market)
+        if shape is None:
+            continue
+        market_name, selections = shape
+        prices = _selection_prices(market)
+        if len(prices) == len(selections):
+            results.append((market_name, selections, prices))
+    return results
 
 
 def _event_quotes(
@@ -692,7 +700,7 @@ def _event_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for the event's result market, empty when it has none.
+        Quotes for the event's result markets, empty when it has none.
 
     Raises
     ------
@@ -709,11 +717,10 @@ def _event_quotes(
     )
     if context is None:
         return []
-    priced = _result_selections(event, sport)
-    if priced is None:
-        return []
-    market_name, selections, prices = priced
-    return _build_quotes(context, market_name, selections, prices)
+    quotes: list[Quote] = []
+    for market_name, selections, prices in _result_selections(event, sport):
+        quotes.extend(_build_quotes(context, market_name, selections, prices))
+    return quotes
 
 
 def _group_competition(wrapper: Tag) -> str:
@@ -767,7 +774,8 @@ def _group_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for every pre-match event in the group.
+        Quotes for every pre-match event in the group, empty when its sport is
+        out of scope.
 
     Raises
     ------
@@ -775,6 +783,8 @@ def _group_quotes(
         If a card does not name exactly two participants.
     """
     sport = resolve_sport(_clean_text(wrapper.get(SPORT_ATTRIBUTE)))
+    if not is_sport_of_interest(sport):
+        return []
     competition = _group_competition(wrapper)
     source_url = _clean_text(wrapper.get(SOURCE_ATTRIBUTE)) or default_source
     quotes: list[Quote] = []

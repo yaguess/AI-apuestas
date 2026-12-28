@@ -40,6 +40,7 @@ from ...common_functions.constants import (
     MARKET_MONEYLINE,
 )
 from ...common_functions.models import Quote
+from ...common_functions.sports import is_sport_of_interest
 from .errors import InterwettenError, InterwettenParseError
 from .storage import PROVIDER, append_quotes
 
@@ -139,6 +140,18 @@ SPORT_BY_ID = {
     1057: "biathlon",
     1076: "mma",
     1090: "cross_country_skiing",
+}
+
+# What: Interwetten competition id to the sport its generic sport id hides.
+# Business rule: The provider files rugby league and rugby union under the one
+# sport id 1003, so the rugby league competitions are told apart by their id:
+# Australia NRL, Super League, State of Origin, and RFL Challenge Cup.
+# Format: Dict of integer provider competition id to lowercase sport slug.
+SPORT_BY_LEAGUE_ID = {
+    405395: "rugby_league",
+    405396: "rugby_league",
+    405746: "rugby_league",
+    408209: "rugby_league",
 }
 
 # What: Spanish weekday abbreviations indexed by ``datetime.weekday``.
@@ -418,7 +431,8 @@ def _event_quotes(
     -------
     list[Quote]
         Quotes for the event's result market, or an empty list when the event
-        offers no fully priced result or has already started.
+        offers no fully priced result, has already started, or belongs to a
+        sport out of scope.
 
     Raises
     ------
@@ -427,7 +441,7 @@ def _event_quotes(
     """
     if not isinstance(event, dict):
         raise InterwettenParseError(f"Event is not a document: {event!r}")
-    if event.get("isLive"):
+    if event.get("isLive") or not is_sport_of_interest(_event_sport(event, document)):
         return []
     outcomes = _result_outcomes(event)
     if outcomes is None:
@@ -579,7 +593,7 @@ def _event_context(
     """
     home_team, away_team = _participants(event)
     return _EventContext(
-        sport=resolve_sport(event.get("sportId"), _sport_name(document)),
+        sport=_event_sport(event, document),
         competition=_clean_text(event.get("leagueName")),
         event_name=f"{home_team} v {away_team}",
         home_team=home_team,
@@ -739,6 +753,28 @@ def _market_name(outcome_count: int) -> str:
         The two-way or three-way market identifier.
     """
     return MARKET_1X2 if outcome_count == THREE_WAY_OUTCOME_COUNT else MARKET_MONEYLINE
+
+
+def _event_sport(event: dict[str, Any], document: dict[str, Any]) -> str:
+    """
+    Read the stable sport identifier of one event.
+
+    Parameters
+    ----------
+    event : dict[str, Any]
+        One captured event document.
+    document : dict[str, Any]
+        Competition document the event belongs to.
+
+    Returns
+    -------
+    str
+        Sport of the event's competition when its sport id covers several
+        sports, or the sport its id or name resolves to.
+    """
+    return SPORT_BY_LEAGUE_ID.get(event.get("leagueId")) or resolve_sport(
+        event.get("sportId"), _sport_name(document)
+    )
 
 
 def _sport_name(document: dict[str, Any]) -> str:

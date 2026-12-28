@@ -30,6 +30,7 @@ from playwright.sync_api import BrowserContext, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import LeovegasError
 from .parser import COUPONS_SECTION
@@ -116,11 +117,15 @@ ALL_SEGMENT = "all"
 # Format: Single forward slash.
 CHAIN_SEPARATOR = "/"
 
-# What: Settling time after the landing coupon opens.
-# Business rule: The app requests its sport declaration after the shell renders,
-# so the capture waits once instead of polling the endpoint.
+# What: Longest wait for the app to request its sport declaration.
+# Business rule: The app requests it after the shell renders, which takes far
+# longer on a busy computer; the wait ends as soon as the declaration arrives.
 # Units: Milliseconds.
-LANDING_SETTLE_MS = 12_000
+DECLARATION_TIMEOUT_MS = 60_000
+
+# What: Interval between checks that the declaration has arrived.
+# Format: Whole milliseconds.
+DECLARATION_POLL_MS = 500
 
 # What: Locale and timezone asked of the captured browser.
 # Business rule: Coupon labels and prices must match the Spanish market the
@@ -204,7 +209,7 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
         If the landing coupon cannot be opened or no coupon returns a payload.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,
@@ -283,6 +288,7 @@ def _fetch_declaration(page: Page, url: str, timeout_ms: int) -> Any:
     page.on("response", listener)
     try:
         _open_landing(page, url, timeout_ms)
+        _await_declaration(page, holder)
     finally:
         page.remove_listener("response", listener)
     return _decode_payload(holder.get("body"))
@@ -290,7 +296,7 @@ def _fetch_declaration(page: Page, url: str, timeout_ms: int) -> Any:
 
 def _open_landing(page: Page, url: str, timeout_ms: int) -> None:
     """
-    Open the landing coupon and let its navigation render.
+    Open the landing coupon.
 
     Parameters
     ----------
@@ -310,7 +316,23 @@ def _open_landing(page: Page, url: str, timeout_ms: int) -> None:
         page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     except PlaywrightError as exc:
         raise LeovegasScrapeError(f"Could not open the LeoVegas coupon {url}: {exc}") from exc
-    page.wait_for_timeout(LANDING_SETTLE_MS)
+
+
+def _await_declaration(page: Page, holder: dict[str, Any]) -> None:
+    """
+    Wait until the landing coupon has received its sport declaration.
+
+    Parameters
+    ----------
+    page : Page
+        Page the capture drives.
+    holder : dict[str, Any]
+        Mapping the response listener stores the declaration body in.
+    """
+    waited = 0
+    while "body" not in holder and waited < DECLARATION_TIMEOUT_MS:
+        page.wait_for_timeout(DECLARATION_POLL_MS)
+        waited += DECLARATION_POLL_MS
 
 
 def _record_declaration(holder: dict[str, Any]) -> Callable[[Any], None]:

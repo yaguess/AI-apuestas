@@ -31,7 +31,7 @@ from playwright.sync_api import BrowserContext, Locator, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
-from ...common_functions.browser import skip_heavy_resources
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import BetfairError
 from .parser import RESULT_MARKET_TYPES
@@ -155,6 +155,12 @@ RESULT_OPTION_SELECTORS = (
 # Format: Absolute path fragment.
 CARDS_PATH_MARKER = "bff-gql"
 
+# What: Type name of the legal-notice card closing every page.
+# Business rule: The provider publishes it with the page's own layout, so it
+# tells a page without match prices from a page that failed to load.
+# Format: GraphQL type name in quotes, as it appears in a payload.
+FOOTER_CARD_MARKER = '"RegulatoryCard"'
+
 # What: Longest wait for a page to publish its cards.
 # Business rule: The app renders its shell first and requests its cards after,
 # which takes many seconds on a busy computer.
@@ -232,10 +238,13 @@ class PageVisit(NamedTuple):
         Merged card documents of the page.
     links : list[str]
         Links the page rendered.
+    is_complete : bool
+        Whether the page loaded, even when it holds no card.
     """
 
     cards: list[dict]
     links: list[str]
+    is_complete: bool
 
 
 class BetfairScrapeError(BetfairError):
@@ -308,14 +317,13 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
         If no coupon returns a card document.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,
                 viewport=COUPON_VIEWPORT,
                 **CAPTURE_CONTEXT_SETTINGS,
             )
-            skip_heavy_resources(context)
             coupons = _captured_coupons(context, url, timeout_ms)
         finally:
             browser.close()
@@ -354,10 +362,19 @@ class _PageWalk:
         -------
         PageVisit
             Cards and links the page published.
+
+        Note
+        ----
+        A page that did not finish loading is opened once more; one that loaded
+        without match prices is not.
         """
-        if url not in self.visits:
-            self.visits[url] = _visit_page(self.context, url, self.timeout_ms)
-        return self.visits[url]
+        if url in self.visits:
+            return self.visits[url]
+        visit = _visit_page(self.context, url, self.timeout_ms)
+        if not visit.is_complete:
+            visit = _visit_page(self.context, url, self.timeout_ms)
+        self.visits[url] = visit
+        return visit
 
     def visit_sport(self, link: str) -> None:
         """
@@ -518,17 +535,19 @@ def _visit_page(context: BrowserContext, url: str, timeout_ms: int) -> PageVisit
     page = context.new_page()
     held: list[str] = []
     links: list[str] = []
+    is_complete = False
     page.on("response", _record_card_payload(held))
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
         _await_cards(page, held)
         links.extend(page.evaluate(PAGE_LINKS_SCRIPT))
         _publish_every_card(page, held)
+        is_complete = _page_is_rendered(page, held)
     except PlaywrightError:
-        return PageVisit(cards=_merge_cards(held), links=links)
+        is_complete = bool(_merge_cards(held))
     finally:
         page.close()
-    return PageVisit(cards=_merge_cards(held), links=links)
+    return PageVisit(cards=_merge_cards(held), links=links, is_complete=is_complete)
 
 
 def _publish_every_card(page: Page, held: list[str]) -> None:
@@ -560,8 +579,8 @@ def _await_cards(page: Page, held: list[str]) -> None:
 
     Note
     ----
-    A page without any priced card ends the wait once its links are rendered and
-    no further payload arrives.
+    A page without any priced card ends the wait once it is rendered and no
+    further payload arrives.
     """
     waited = 0
     quiet = 0
@@ -569,14 +588,42 @@ def _await_cards(page: Page, held: list[str]) -> None:
     while waited < PAGE_WAIT_MS and quiet < QUIET_POLLS:
         page.wait_for_timeout(CARD_POLL_MS)
         waited += CARD_POLL_MS
-        ready = bool(_merge_cards(held)) or _links_are_rendered(page)
+        ready = _page_is_rendered(page, held)
         quiet = quiet + 1 if ready and len(held) == known else 0
         known = len(held)
 
 
+def _page_is_rendered(page: Page, held: list[str]) -> bool:
+    """
+    Report whether a page finished loading its own content.
+
+    Parameters
+    ----------
+    page : Page
+        Page the capture drives.
+    held : list[str]
+        Payloads the page published so far.
+
+    Returns
+    -------
+    bool
+        True when the page published a card, or shows that it has none.
+
+    Note
+    ----
+    A sport page without cards must render its own links. Any other page has no
+    such links, so its closing card is what proves that it loaded.
+    """
+    if _merge_cards(held):
+        return True
+    if SPORT_LINK_PATTERN.match(page.url.removeprefix(LINK_BASE_URL)):
+        return _links_are_rendered(page)
+    return any(FOOTER_CARD_MARKER in body for body in held)
+
+
 def _links_are_rendered(page: Page) -> bool:
     """
-    Report whether a page rendered the links below its sport menu.
+    Report whether a sport page rendered the links to its own events.
 
     Parameters
     ----------
@@ -586,12 +633,15 @@ def _links_are_rendered(page: Page) -> bool:
     Returns
     -------
     bool
-        True when the page links a coupon or a competition.
+        True when the page links a coupon or a competition of its own sport.
+
+    Note
+    ----
+    Every page promotes competitions of other sports before its own content is
+    ready, so those links say nothing about the page.
     """
-    return any(
-        COMPETITION_LINK_PATTERN.match(link) or COUPON_LINK_PATTERN.match(unquote(link))
-        for link in page.evaluate(PAGE_LINKS_SCRIPT)
-    )
+    sport_link = page.url.removeprefix(LINK_BASE_URL)
+    return bool(_sport_pages(page.evaluate(PAGE_LINKS_SCRIPT), sport_link))
 
 
 def _request_result_market(page: Page, held: list[str]) -> None:

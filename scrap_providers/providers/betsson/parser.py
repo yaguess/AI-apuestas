@@ -30,12 +30,15 @@ from typing import Any, Callable, NamedTuple
 from bs4 import BeautifulSoup, Tag
 
 from ...common_functions.constants import (
+    ROW_LINK_SELECTOR,
     MARKET_1X2,
     MARKET_MONEYLINE,
     SELECTIONS_1X2,
     SELECTIONS_2WAY,
 )
+from ...common_functions.links import event_page_url
 from ...common_functions.models import Quote
+from ...common_functions.sports import is_sport_of_interest
 from .errors import BetssonError, BetssonParseError
 from .storage import PROVIDER, append_quotes
 
@@ -229,6 +232,8 @@ class EventContext(NamedTuple):
         UTC capture timestamp.
     raw_file : str
         Source capture path.
+    event_url : str or None
+        Provider page of the match, when the row links to it.
 
     Note
     ----
@@ -246,6 +251,7 @@ class EventContext(NamedTuple):
     source_url: str
     captured_at: datetime
     raw_file: str
+    event_url: str | None
 
 
 def resolve_sport(slug: str) -> str:
@@ -342,28 +348,6 @@ def _market_code(market: Tag) -> str:
     return _clean_text(market.get(MARKET_ID_ATTRIBUTE)).rsplit(ID_SEPARATOR, 1)[-1]
 
 
-def _result_market(event: Tag) -> tuple[Tag, tuple[str, tuple[tuple[str, str], ...]]] | None:
-    """
-    Pick the result market of an event row.
-
-    Parameters
-    ----------
-    event : bs4.element.Tag
-        Event row to inspect.
-
-    Returns
-    -------
-    tuple[Tag, tuple[str, tuple[tuple[str, str], ...]]] or None
-        Result market element with the normalized market identifier and its
-        selections, or None when the row exposes no market the schema models.
-    """
-    for market in event.select(MARKET_SELECTOR):
-        shape = RESULT_MARKET_BY_CODE.get(_market_code(market))
-        if shape is not None:
-            return market, shape
-    return None
-
-
 def _parse_price(raw: str) -> Decimal | None:
     """
     Convert one provider price into decimal odds.
@@ -451,9 +435,9 @@ def _selection_prices(
 
 def _result_selections(
     event: Tag,
-) -> tuple[str, tuple[tuple[str, str], ...], list[Decimal]] | None:
+) -> list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]]:
     """
-    Read the priced result market of an event row.
+    Read the priced result markets of an event row.
 
     Parameters
     ----------
@@ -462,18 +446,26 @@ def _result_selections(
 
     Returns
     -------
-    tuple[str, tuple[tuple[str, str], ...], list[Decimal]] or None
-        Market identifier, its selections, and one price per selection, or None
-        when the row has no complete result market.
+    list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]]
+        Market identifier, its selections, and one price per selection, in row
+        order, with at most one entry for the three-way result and one for the
+        two-way result.
+
+    Note
+    ----
+    When several complete markets of the same kind qualify, the first one of the
+    row wins.
     """
-    resolved = _result_market(event)
-    if resolved is None:
-        return None
-    market, (market_name, selections) = resolved
-    prices = _selection_prices(market, selections)
-    if prices is None:
-        return None
-    return market_name, selections, prices
+    results: dict[str, tuple[str, tuple[tuple[str, str], ...], list[Decimal]]] = {}
+    for market in event.select(MARKET_SELECTOR):
+        shape = RESULT_MARKET_BY_CODE.get(_market_code(market))
+        if shape is None or shape[0] in results:
+            continue
+        market_name, selections = shape
+        prices = _selection_prices(market, selections)
+        if prices is not None:
+            results[market_name] = (market_name, selections, prices)
+    return list(results.values())
 
 
 def _selection_name(selection: str, label: str, context: EventContext) -> str:
@@ -549,6 +541,7 @@ def _event_context(
     date_label, event_time = label
     home, away = participants
     competition = _clean_text(_first_text(event.select_one(COMPETITION_SELECTOR)))
+    link = event.select_one(ROW_LINK_SELECTOR)
     return EventContext(
         sport=sport,
         competition=competition,
@@ -560,6 +553,7 @@ def _event_context(
         source_url=source_url,
         captured_at=captured_at,
         raw_file=raw_file,
+        event_url=event_page_url(source_url, link.get("href") if link else None),
     )
 
 
@@ -658,6 +652,7 @@ def _build_quotes(
             source_url=context.source_url,
             captured_at=context.captured_at,
             raw_file=context.raw_file,
+            event_url=context.event_url,
         )
         for (selection, label), odds in zip(selections, prices, strict=True)
     ]
@@ -690,7 +685,7 @@ def _event_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for the event's result market, empty when it has none.
+        Quotes for the event's result markets, empty when it has none.
 
     Raises
     ------
@@ -706,11 +701,11 @@ def _event_quotes(
     )
     if context is None:
         return []
-    priced = _result_selections(event)
-    if priced is None:
-        return []
-    market_name, selections, prices = priced
-    return _build_quotes(context, market_name, selections, prices)
+    return [
+        quote
+        for market_name, selections, prices in _result_selections(event)
+        for quote in _build_quotes(context, market_name, selections, prices)
+    ]
 
 
 def _group_quotes(
@@ -737,7 +732,8 @@ def _group_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for every pre-match event in the group.
+        Quotes for every pre-match event in the group, empty when its sport is
+        not one the project is interested in.
 
     Raises
     ------
@@ -745,6 +741,8 @@ def _group_quotes(
         If a row does not name exactly two participants.
     """
     sport = resolve_sport(_clean_text(wrapper.get(SPORT_ATTRIBUTE)))
+    if not is_sport_of_interest(sport):
+        return []
     source_url = _clean_text(wrapper.get(SOURCE_ATTRIBUTE)) or default_source
     quotes: list[Quote] = []
     for event in wrapper.select(EVENT_SELECTOR):
@@ -811,7 +809,8 @@ def parse_captured_events(
     if not quotes:
         raise BetssonParseError(
             "No result-market quotes found. The capture may be empty, contain "
-            "only in-play events, or use markets this parser does not model."
+            "only in-play events or sports out of scope, or use markets this "
+            "parser does not model."
         )
     return _deduplicate(quotes)
 

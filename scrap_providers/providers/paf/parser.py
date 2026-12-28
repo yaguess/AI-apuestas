@@ -13,16 +13,19 @@ A result market is recognised from the offer type and from the outcome types
 rather than from a market name, because the name is translated and changes per
 sport: the offer must be a match offer, and its outcomes must be one home and
 one away outcome, plus a draw outcome when the provider quotes three prices.
+The offer's criterion must then cover the full match, because a half, a set, or
+a draw-no-bet offer shares both the offer type and the outcome types.
 
-Spread, total, and half-period markets are skipped: they either carry a line
-value the schema does not model, or they put a second outcome on the same side
-of the match. In-play events are skipped as well, because the schema records
-pre-match prices only.
+Spread and total markets are skipped as well, because they carry a line value
+the schema does not model. In-play events and sports outside the project's scope
+are skipped too. An event that prices both a three-way and a two-way result
+yields both markets.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -34,6 +37,7 @@ from ...common_functions.constants import (
     MARKET_MONEYLINE,
 )
 from ...common_functions.models import Quote
+from ...common_functions.sports import is_sport_of_interest
 from .errors import PafError, PafParseError
 from .storage import PROVIDER, append_quotes
 
@@ -48,6 +52,27 @@ EVENT_TIMEZONE = "Europe/Madrid"
 # result market is selected by this type rather than by its translated name.
 # Format: Integer Kambi bet-offer type identifier.
 RESULT_OFFER_TYPE_ID = 2
+
+# What: Prefix of the criterion lifetimes that cover the full match.
+# Business rule: The provider publishes ``FULL_TIME`` and ``FULL_TIME_OVERTIME``
+# for a whole match and another value for a part of it. Sports such as tennis
+# publish no lifetime, so only a different value rejects an offer.
+# Format: Uppercase Kambi criterion lifetime prefix.
+FULL_MATCH_LIFETIME_PREFIX = "FULL_TIME"
+
+# What: Criterion names of match offers that are not the full-match result.
+# Business rule: Parts of a match, draw-no-bet, qualification, and series offers
+# share the offer type and outcome types of the result, and not every sport
+# publishes a lifetime. Both the English and the Spanish names are read.
+# Format: Case-insensitive regular expression searched in a criterion name.
+NON_RESULT_CRITERION_PATTERN = re.compile(
+    r"\b(?:half|quarter|period|sets?|maps?|frames?|legs?|rounds?|games? \d+"
+    r"|\d+(?:st|nd|rd|th)|first|second|third|fourth"
+    r"|draw no bet|double chance|handicap|to qualify|to advance|series"
+    r"|mitad|parte|cuarto|per[ií]odo|mapas?|asaltos?|primer[ao]?|segund[ao]"
+    r"|empate no|doble oportunidad|h[aá]ndicap|clasifica\w*|serie)\b",
+    re.IGNORECASE,
+)
 
 # What: Minimum and maximum outcome counts of a modelled market.
 # Business rule: Only a two-way or three-way result fits the schema.
@@ -134,7 +159,7 @@ SPORT_BY_PATH_KEY = {
     "wrestling": "wrestling",
     "wwe_pro_wrestling": "wrestling",
     "esports": "esports",
-    "esports_football": "esports",
+    "esports_football": "esports_football",
     "esports_basketball": "esports",
     "bandy": "bandy",
     "floorball": "floorball",
@@ -418,7 +443,7 @@ def _event_quotes(
     capture: _CaptureContext,
 ) -> list[Quote]:
     """
-    Build the quotes of one event's result market.
+    Build the quotes of one event's result markets.
 
     Parameters
     ----------
@@ -430,8 +455,9 @@ def _event_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for the event's result market, or an empty list when the event
-        is already in play or offers no fully priced result.
+        Quotes for the event's result markets, or an empty list when the event
+        is already in play, belongs to a sport out of scope, or offers no fully
+        priced result.
 
     Raises
     ------
@@ -441,11 +467,36 @@ def _event_quotes(
     details = _event_details(event)
     if _clean_text(details.get("state")).upper() != PRE_MATCH_STATE:
         return []
-    home_team, away_team = _participants(details)
-    outcomes = _result_outcomes(event, home_team, away_team)
-    if outcomes is None:
+    if not is_sport_of_interest(_event_sport(details)):
         return []
-    return _market_quotes(outcomes, _event_context(details, home_team, away_team, capture))
+    home_team, away_team = _participants(details)
+    context = _event_context(details, home_team, away_team, capture)
+    return [
+        quote
+        for outcomes in _result_markets(event, home_team, away_team)
+        for quote in _market_quotes(outcomes, context)
+    ]
+
+
+def _event_sport(details: dict[str, Any]) -> str:
+    """
+    Read the normalized sport of an event.
+
+    Parameters
+    ----------
+    details : dict[str, Any]
+        The event document the entry describes.
+
+    Returns
+    -------
+    str
+        Stable sport identifier.
+    """
+    keys = _path_keys(details)
+    # The platform files virtual football below real football, with its sport code.
+    if "esports_football" in keys:
+        return "esports_football"
+    return resolve_sport(_clean_text(details.get("sport")), keys)
 
 
 def _event_details(entry: dict[str, Any]) -> dict[str, Any]:
@@ -499,7 +550,7 @@ def _event_context(
         Metadata common to every quote of the event.
     """
     return _EventContext(
-        sport=resolve_sport(_clean_text(details.get("sport")), _path_keys(details)),
+        sport=_event_sport(details),
         competition=_competition(details),
         event_name=f"{home_team} v {away_team}",
         home_team=home_team,
@@ -544,13 +595,13 @@ def _participants(details: dict[str, Any]) -> tuple[str, str]:
     return home_team, away_team
 
 
-def _result_outcomes(
+def _result_markets(
     entry: dict[str, Any],
     home_team: str,
     away_team: str,
-) -> list[dict[str, Any]] | None:
+) -> list[list[dict[str, Any]]]:
     """
-    Select the fully priced result market of one captured listing entry.
+    Select the fully priced result markets of one captured listing entry.
 
     Parameters
     ----------
@@ -563,23 +614,52 @@ def _result_outcomes(
 
     Returns
     -------
-    list[dict[str, Any]] or None
-        The result market's outcomes ordered home, draw, away, or None when the
+    list[list[dict[str, Any]]]
+        Outcomes of each result market ordered home, draw, away. The list holds
+        at most one three-way and one two-way market, and is empty when the
         event offers no fully priced result.
 
     Note
     ----
-    The market name is translated and differs per sport, so candidates are
-    recognised by their offer type and by the shape of their outcomes. An event
-    quotes its result market once, so the first candidate wins.
+    Candidates are recognised by their offer type, their criterion, and the
+    shape of their outcomes. The first candidate of each market wins.
     """
+    markets: dict[str, list[dict[str, Any]]] = {}
     for offer in entry.get("betOffers") or []:
         if (offer.get("betOfferType") or {}).get("id") != RESULT_OFFER_TYPE_ID:
             continue
+        if not _covers_full_match(offer):
+            continue
         outcomes = _ordered_outcomes(offer.get("outcomes") or [], home_team, away_team)
         if outcomes is not None:
-            return outcomes
-    return None
+            markets.setdefault(_market_name(len(outcomes)), outcomes)
+    return list(markets.values())
+
+
+def _covers_full_match(offer: dict[str, Any]) -> bool:
+    """
+    Report whether a match offer prices the result of the full match.
+
+    Parameters
+    ----------
+    offer : dict[str, Any]
+        One captured match offer.
+
+    Returns
+    -------
+    bool
+        True when the criterion names no part of the match and no other bet. An
+        offer without a named criterion is rejected, because its scope cannot be
+        verified.
+    """
+    criterion = offer.get("criterion") or {}
+    lifetime = _clean_text(criterion.get("lifetime")).upper()
+    if lifetime and not lifetime.startswith(FULL_MATCH_LIFETIME_PREFIX):
+        return False
+    names = [_clean_text(criterion.get(key)) for key in ("englishLabel", "label")]
+    if not any(names):
+        return False
+    return not any(NON_RESULT_CRITERION_PATTERN.search(name) for name in names)
 
 
 def _ordered_outcomes(

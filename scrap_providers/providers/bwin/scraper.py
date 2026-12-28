@@ -40,7 +40,7 @@ from playwright.sync_api import BrowserContext, Error as PlaywrightError, Page, 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-from ...common_functions.browser import skip_heavy_resources
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import BwinError
 from .parser import (
@@ -75,6 +75,12 @@ SPORTS_PATH = f"/es/{SPORTS_PATH_MARKER}"
 # every sport the site offers.
 # Format: Absolute path without a trailing slash.
 SPORT_DIRECTORY_PATH = f"{SPORTS_PATH}/todas"
+
+# What: Times the sport directory is opened before the capture fails.
+# Business rule: Every sport is discovered there, so one interrupted load must
+# not cost the whole provider.
+# Units: Count of attempts.
+DIRECTORY_ATTEMPTS = 3
 
 # What: Path segment that introduces the competition routes of a sport.
 # Use case: A country or tournament coupon hangs off the sport under it.
@@ -618,14 +624,13 @@ def _capture_pages(
     what makes Bwin serve an interstitials-only coupon.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 **CAPTURE_BROWSER_SETTINGS,
                 user_agent=USER_AGENT,
                 viewport=COUPON_VIEWPORT,
             )
-            skip_heavy_resources(context)
             return _walk_pages(context, url, with_competitions, timeout_ms)
         finally:
             browser.close()
@@ -736,7 +741,7 @@ def _discover_routes(context: BrowserContext, timeout_ms: int) -> list[str]:
     page.set_default_timeout(timeout_ms)
     try:
         url = f"{BASE_URL}{SPORT_DIRECTORY_PATH}"
-        if not _open_page(page, url, timeout_ms):
+        if not any(_open_page(page, url, timeout_ms) for _ in range(DIRECTORY_ATTEMPTS)):
             raise BwinScrapeError(f"Bwin sport directory did not load: {url}")
         _reveal_lists(page)
         routes = sport_routes_from(_page_links(page, SPORTS_PATH))
@@ -1085,17 +1090,22 @@ def _goto(page: Page, url: str, timeout_ms: int) -> bool:
     Returns
     -------
     bool
-        True when the document loaded without a client or server error.
+        True when the site answered without a client or server error.
 
     Note
     ----
     A failed navigation is reported instead of raised, because a capture keeps
     the routes it did reach. Bwin's client rewrites its own route while a page
     loads, which aborts the navigation the browser started, so an aborted
-    navigation is one of the outcomes a route can have.
+    navigation is one of the outcomes a route can have. On a busy computer the
+    page's scripts can outlast the time limit although its pre-rendered content
+    has arrived, so a document that is still loading counts as open.
     """
     try:
-        response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        response = page.goto(url, wait_until="commit", timeout=timeout_ms)
+        page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+    except PlaywrightTimeoutError:
+        return page.url == url
     except PlaywrightError:
         return False
     return response is None or response.status < 400
@@ -1253,10 +1263,16 @@ def _advance_coupon(page: Page, *, stalled: bool) -> int:
     -------
     int
         Scroll position reached after the step.
+
+    Note
+    ----
+    The way back down covers the distance scrolled up as well, because a coupon
+    that stops short of its end looks as if it were still moving.
     """
-    if stalled:
-        _scroll_coupon(page, SCROLL_BACK_PX)
-    return _scroll_coupon(page, SCROLL_STEP_PX)
+    if not stalled:
+        return _scroll_coupon(page, SCROLL_STEP_PX)
+    _scroll_coupon(page, SCROLL_BACK_PX)
+    return _scroll_coupon(page, SCROLL_STEP_PX - SCROLL_BACK_PX)
 
 
 def _scroll_coupon(page: Page, step_px: int) -> int:

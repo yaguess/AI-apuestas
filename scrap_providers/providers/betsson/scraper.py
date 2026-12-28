@@ -16,12 +16,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 from playwright.sync_api import BrowserContext, Page, Response, TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import BetssonError
 from .parser import (
@@ -103,6 +104,37 @@ SITE_TIMEZONE = "Europe/Madrid"
 # Format: Mapping of Playwright viewport keys to device pixels.
 BROWSER_VIEWPORT = {"width": 1440, "height": 1600}
 
+# What: Query that opens a page directly on its live-and-upcoming view.
+# Business rule: Competition pages offer no other wide view, and opening it by
+# address avoids rendering the coupon twice.
+# Format: URL query string with its leading question mark.
+UPCOMING_VIEW_QUERY = "?tab=liveAndUpcoming"
+
+# What: Pages opened inside one running application before it is loaded afresh.
+# Business rule: Loading the application takes far longer than showing one of its
+# pages, so the walk moves inside it; a fresh start now and then keeps the
+# memory of a long walk bounded.
+# Units: Count of pages.
+PAGES_PER_APPLICATION = 40
+
+# What: Pause after asking the running application for another page.
+# Business rule: The application removes the previous page's rows first, and
+# reading before that would see the page being left.
+# Units: Milliseconds.
+IN_APP_PAUSE_MS = 300
+
+# What: Longest wait for a page opened inside the running application.
+# Business rule: Such a page normally shows its rows within three seconds; one
+# that does not is loaded in full instead of being taken for an empty page.
+# Units: Milliseconds.
+IN_APP_TIMEOUT_MS = 10_000
+
+# What: Part of the address the application reads its event tables from.
+# Business rule: The answer states how many events a page has, which tells a page
+# without events from one that has not finished loading.
+# Format: URL path fragment.
+EVENTS_TABLE_MARKER = "/widgets/events-table/"
+
 # What: Timeout for clicking a single notice control.
 # Business rule: An absent or covered control must not stall the whole capture.
 # Units: Milliseconds.
@@ -119,7 +151,13 @@ ROW_RENDER_TIMEOUT_MS = 25_000
 # Business rule: Rows arrive in batches, so the count is polled until it stops
 # growing rather than read once.
 # Units: Milliseconds.
-RENDER_POLL_MS = 2_000
+RENDER_POLL_MS = 500
+
+# What: Consecutive unchanged checks after which a page counts as rendered.
+# Business rule: Rows arrive in batches, so one unchanged check at a short
+# interval could be the gap between two batches rather than the end.
+# Units: Count of checks.
+RENDER_SETTLED_POLLS = 3
 
 # What: Timeout for a page's competition list to finish rendering.
 # Business rule: The all-leagues view builds its list in batches as well, so its
@@ -144,6 +182,11 @@ VIEW_SETTLE_TIMEOUT_MS = 15_000
 # every page from one origin without a documented rate limit.
 # Units: Milliseconds.
 NAVIGATION_PAUSE_MS = 1_000
+
+# What: Address of a page that never reached its destination.
+# Use case: Skips the render wait for a competition whose load failed.
+# Format: Browser-internal URL.
+BLANK_PAGE_URL = "about:blank"
 
 # What: Greatest number of sport pages walked in one capture.
 # Business rule: Every sport the navigation advertises is walked, and this bound
@@ -291,7 +334,7 @@ def _capture_html(*, headless: bool, timeout_ms: int, url: str, all_pages: bool)
         If no captured page renders an event row.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 locale=SITE_LOCALE,
@@ -386,16 +429,24 @@ def _capture_sports(
     groups: list[str] = []
     competitions: list[str] = []
     pending = _unique(seeds)[:MAX_CAPTURED_SPORTS]
-    for sport in pending:
-        sport_groups, sport_competitions, revealed = _walk_sport(context, sport, url, timeout_ms)
-        groups.extend(sport_groups)
-        competitions.extend(sport_competitions)
-        _queue_sports(pending, revealed)
+    walk = AppWalk(context, timeout_ms)
+    try:
+        walk.start(url)
+        for sport in pending:
+            sport_groups, sport_competitions, revealed = _walk_sport(
+                context, walk, sport, url, timeout_ms
+            )
+            groups.extend(sport_groups)
+            competitions.extend(sport_competitions)
+            _queue_sports(pending, revealed)
+    finally:
+        walk.close()
     return groups, competitions
 
 
 def _walk_sport(
     context: BrowserContext,
+    walk: AppWalk,
     sport: str,
     url: str,
     timeout_ms: int,
@@ -407,6 +458,8 @@ def _walk_sport(
     ----------
     context : BrowserContext
         Browser context the page is created in.
+    walk : AppWalk
+        Running application the sport is opened in.
     sport : str
         Sport route slug to open.
     url : str
@@ -419,9 +472,52 @@ def _walk_sport(
     tuple[list[str], list[str], list[str]]
         Captured event row wrappers, the competition routes of the sport, and
         every sport route the page revealed.
+
+    Note
+    ----
+    A sport the running application does not show is visited in a page of its
+    own, so a slow answer never costs the sport.
     """
-    groups, links = _visit_page(context, CaptureTarget(sport, sport), url, timeout_ms)
+    visited = _visit_in_app(walk, sport, timeout_ms)
+    if visited is None:
+        visited = _visit_page(context, CaptureTarget(sport, sport), url, timeout_ms)
+    groups, links = visited
     return groups, _competition_routes(links, sport), _sport_routes(links)
+
+
+def _visit_in_app(
+    walk: AppWalk, sport: str, timeout_ms: int
+) -> tuple[list[str], list[str]] | None:
+    """
+    Read one sport page inside the running application.
+
+    Parameters
+    ----------
+    walk : AppWalk
+        Running application the sport is opened in.
+    sport : str
+        Sport route slug to open.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    tuple[list[str], list[str]] or None
+        Captured event row wrappers and the sportsbook routes the page links to,
+        or None when the application did not show the sport.
+    """
+    try:
+        page = walk.show(sport)
+        if page is None:
+            return None
+        _select_prematch(page, timeout_ms)
+        _restore_prematch_rows(page, timeout_ms)
+        groups = _capture_rows(page, sport)
+        routes = _unique(_read_page_routes(page) + _widen_competition_routes(page, timeout_ms))
+        return groups, routes
+    except PlaywrightError:
+        walk.close()
+        return None
 
 
 def _queue_sports(pending: list[str], revealed: list[str]) -> None:
@@ -470,11 +566,280 @@ def _capture_competitions(
     walk independent of the tab set a sport page happens to serve.
     """
     groups: list[str] = []
-    for route in competitions[:MAX_CAPTURED_COMPETITIONS]:
-        target = CaptureTarget(route, _sport_of_route(route))
-        competition_groups, _links = _visit_page(context, target, url, timeout_ms)
-        groups.extend(competition_groups)
+    walk = AppWalk(context, timeout_ms)
+    try:
+        for route in competitions[:MAX_CAPTURED_COMPETITIONS]:
+            groups.extend(_capture_competition(walk, route, timeout_ms))
+    finally:
+        walk.close()
     return groups
+
+
+def _capture_competition(walk: AppWalk, route: str, timeout_ms: int) -> list[str]:
+    """
+    Read one competition, inside the running application when it shows it.
+
+    Parameters
+    ----------
+    walk : AppWalk
+        Running application the competition is opened in.
+    route : str
+        Competition route to open.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    list[str]
+        One marked wrapper per captured event row.
+    """
+    sport = _sport_of_route(route)
+    try:
+        page = walk.show(route, UPCOMING_VIEW_QUERY)
+        if page is not None:
+            _restore_prematch_rows(page, timeout_ms)
+            return _capture_rows(page, sport)
+    except PlaywrightError:
+        walk.close()
+    return _read_competition(walk.load(route), sport, timeout_ms)
+
+
+class AppWalk:
+    """
+    Show one sportsbook page after another inside one running application.
+
+    Parameters
+    ----------
+    context : BrowserContext
+        Browser context the application page is created in.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Note
+    ----
+    Loading the application takes about ten seconds and showing another of its
+    pages about one, so the walk changes the address the way the application's
+    own links do instead of loading every page from the start.
+    """
+
+    def __init__(self, context: BrowserContext, timeout_ms: int) -> None:
+        self._context = context
+        self._timeout_ms = timeout_ms
+        self._page: Page | None = None
+        self._shown = 0
+
+    def show(self, route: str, query: str = "") -> Page | None:
+        """
+        Show a page inside the running application.
+
+        Parameters
+        ----------
+        route : str
+            Sport or competition route to show.
+        query : str
+            Address query with its leading question mark, empty for none.
+
+        Returns
+        -------
+        Page or None
+            Page showing the route's own rows, or stated by the site to have no
+            events; None when the page has to be loaded in full.
+        """
+        if self._page is None or self._shown >= PAGES_PER_APPLICATION:
+            return None
+        self._shown += 1
+        answers: list[Response] = []
+        listener = _table_listener(answers)
+        self._page.on("response", listener)
+        try:
+            self._page.evaluate(OPEN_IN_APP_SCRIPT, f"{SPORTS_PATH}/{route}{query}")
+            shown = _await_route_rows(self._page, route) or _states_no_events(answers)
+        finally:
+            self._page.remove_listener("response", listener)
+        return self._page if shown else None
+
+    def load(self, route: str) -> Page:
+        """
+        Load the application afresh on a competition page.
+
+        Parameters
+        ----------
+        route : str
+            Competition route to open.
+
+        Returns
+        -------
+        Page
+            New page that is loading the competition.
+        """
+        self.close()
+        self._page = self._context.new_page()
+        self._shown = 0
+        _start_loading(self._page, route, self._timeout_ms)
+        return self._page
+
+    def start(self, url: str) -> None:
+        """
+        Load the application on the sports hub.
+
+        Parameters
+        ----------
+        url : str
+            Betsson hub URL to open.
+        """
+        self.close()
+        page = self._context.new_page()
+        page.set_default_timeout(self._timeout_ms)
+        if not _goto(page, url, self._timeout_ms):
+            page.close()
+            return
+        _await_rows(page, self._timeout_ms)
+        self._page = page
+        self._shown = 0
+
+    def close(self) -> None:
+        """
+        Close the application page, if any.
+        """
+        if self._page is not None:
+            self._page.close()
+            self._page = None
+
+
+def _table_listener(answers: list[Response]) -> Callable[[Response], None]:
+    """
+    Build a response listener that keeps the event-table answers.
+
+    Parameters
+    ----------
+    answers : list[Response]
+        List the listener adds the answers to.
+
+    Returns
+    -------
+    Callable[[Response], None]
+        Listener suitable for a Playwright response event.
+    """
+
+    def listener(response: Response) -> None:
+        """
+        Keep one response when it holds an event table.
+
+        Parameters
+        ----------
+        response : Response
+            Response the page received.
+        """
+        if EVENTS_TABLE_MARKER in response.url:
+            answers.append(response)
+
+    return listener
+
+
+def _states_no_events(answers: list[Response]) -> bool:
+    """
+    Tell whether the site itself stated that a page has no events.
+
+    Parameters
+    ----------
+    answers : list[Response]
+        Event-table answers received for the page.
+
+    Returns
+    -------
+    bool
+        True when there is an answer and every answer counts zero events.
+    """
+    try:
+        totals = [answer.json()["data"]["totalItemCount"] for answer in answers]
+    except (PlaywrightError, ValueError, KeyError, TypeError):
+        return False
+    return bool(totals) and not any(totals)
+
+
+def _await_route_rows(page: Page, route: str) -> bool:
+    """
+    Wait until a page shows a settled table holding only a route's own rows.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page whose application was asked for the route.
+    route : str
+        Sport or competition route the rows must belong to.
+
+    Returns
+    -------
+    bool
+        True when the route's rows settled within the budget.
+    """
+    page.wait_for_timeout(IN_APP_PAUSE_MS)
+    elapsed = IN_APP_PAUSE_MS
+    previous = settled = 0
+    while elapsed < IN_APP_TIMEOUT_MS:
+        count = int(page.evaluate(COUNT_ROUTE_ROWS_SCRIPT, f"{SPORTS_PATH}/{route}/"))
+        settled = settled + 1 if count > 0 and count == previous else 0
+        if settled >= RENDER_SETTLED_POLLS:
+            return True
+        previous = count
+        page.wait_for_timeout(RENDER_POLL_MS)
+        elapsed += RENDER_POLL_MS
+    return False
+
+
+def _start_loading(page: Page, route: str, timeout_ms: int) -> None:
+    """
+    Start loading a competition page without waiting for it to render.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page to navigate.
+    route : str
+        Competition route to open.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Note
+    ----
+    A page that does not answer stays blank, so it is read as having no rows
+    instead of failing the capture.
+    """
+    page.set_default_timeout(timeout_ms)
+    address = f"{BASE_URL}{SPORTS_PATH}/{route}{UPCOMING_VIEW_QUERY}"
+    try:
+        page.goto(address, wait_until="commit", timeout=timeout_ms)
+    except PlaywrightError:
+        return
+
+
+def _read_competition(page: Page, sport: str, timeout_ms: int) -> list[str]:
+    """
+    Read the pre-match rows of a competition page that is loading.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page already navigating to the competition.
+    sport : str
+        Provider sport slug the page belongs to.
+    timeout_ms : int
+        Maximum wait in milliseconds for navigation and DOM operations.
+
+    Returns
+    -------
+    list[str]
+        One marked wrapper per event row, empty when the page failed to load.
+    """
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+        if page.url == BLANK_PAGE_URL:
+            return []
+        _await_rows(page, timeout_ms)
+        _restore_prematch_rows(page, timeout_ms)
+        return _capture_rows(page, sport)
+    except PlaywrightError:
+        return []
 
 
 def _visit_page(
@@ -679,9 +1044,11 @@ def _await_routes(page: Page, timeout_ms: int) -> list[str]:
     budget = min(timeout_ms, ROUTE_RENDER_TIMEOUT_MS)
     elapsed = 0
     previous: list[str] = []
+    settled = 0
     while elapsed < budget:
         routes = _read_page_routes(page)
-        if routes and sorted(routes) == sorted(previous):
+        settled = settled + 1 if routes and sorted(routes) == sorted(previous) else 0
+        if settled >= RENDER_SETTLED_POLLS:
             return routes
         previous = routes
         page.wait_for_timeout(RENDER_POLL_MS)
@@ -878,9 +1245,11 @@ def _await_rows(page: Page, timeout_ms: int) -> int:
     budget = min(timeout_ms, ROW_RENDER_TIMEOUT_MS)
     elapsed = 0
     previous = 0
+    settled = 0
     while elapsed < budget:
         count = _row_count(page)
-        if count > 0 and count == previous:
+        settled = settled + 1 if count > 0 and count == previous else 0
+        if settled >= RENDER_SETTLED_POLLS:
             return count
         previous = count
         page.wait_for_timeout(RENDER_POLL_MS)
@@ -1158,6 +1527,31 @@ COUNT_ROWS_SCRIPT = f"""
 # Format: JavaScript arrow function returning the number of pre-match rows.
 COUNT_PREMATCH_ROWS_SCRIPT = f"""
 () => ({DEEP_QUERY_SCRIPT.strip()})('{EVENT_SELECTOR}:not(.{IN_PLAY_CLASS})').length
+"""
+
+# What: JavaScript function that counts event rows when all belong to one route.
+# Business rule: Rows of the page being left must never be read as the rows of
+# the page that was asked for, so a single foreign row makes the count zero.
+# Format: JavaScript arrow function taking the route's path prefix and returning
+# the number of event rows.
+COUNT_ROUTE_ROWS_SCRIPT = f"""
+(prefix) => {{
+    const find = {DEEP_QUERY_SCRIPT.strip()};
+    const links = find('{EVENT_LINK_SELECTOR}');
+    const own = links.every(link => new URL(link.href, location.href).pathname.startsWith(prefix));
+    return links.length && own ? find('{EVENT_SELECTOR}').length : 0;
+}}
+"""
+
+# What: JavaScript function that opens an address inside the running application.
+# Business rule: The application listens to address changes, exactly as it does
+# for the browser's own back and forward buttons.
+# Format: JavaScript arrow function taking a root-relative address.
+OPEN_IN_APP_SCRIPT = """
+(address) => {
+    history.pushState({}, '', address);
+    dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+}
 """
 
 # What: JavaScript function that activates the first element matching a selector.

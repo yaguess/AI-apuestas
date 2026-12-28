@@ -17,7 +17,8 @@ only the site's own semantic hooks are used: the ``match-card`` test id, the
 ``bet-group`` and ``odd-button`` class names, and the hooks that carry the
 participant, competition, outcome label, and live-indicator markup. Total,
 handicap, and double-chance cards are skipped, because their labels carry a line
-value the schema does not model or are not a match result.
+value the schema does not model or are not a match result. Two outcomes are the
+match winner only when each label reads as the participant on its side.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from ...common_functions.constants import (
     SELECTIONS_2WAY,
 )
 from ...common_functions.models import Quote
+from ...common_functions.sports import is_sport_of_interest
 from .errors import WinamaxError, WinamaxParseError
 from .storage import PROVIDER, append_quotes
 
@@ -70,21 +72,9 @@ GROUP_SELECTOR = f"[{GROUP_ATTRIBUTE}]"
 # Format: CSS attribute-prefix selector.
 CARD_SELECTOR = '[data-testid^="match-card-"]'
 
-# What: CSS selector for the competition name of a card.
-# Business rule: The card header names the competition in its own node, one per
-# card, so this is the only reliable competition source.
-# Format: CSS class selector.
-COMPETITION_SELECTOR = ".sc-EyKLS"
-
-# What: CSS selector matching one participant name.
-# Business rule: A result market needs exactly two named participants, and team
-# cards and individual cards expose their names under different hooks.
-# Format: CSS class selector list.
-PARTICIPANT_SELECTOR = ".sc-fmNzgT.hNHTUD"
-
 # What: CSS selector for the market group of a card.
-# Business rule: A card renders its pre-match market in this group; other groups
-# in a card belong to widgets this parser does not model.
+# Business rule: A card renders each pre-match market in one of these groups;
+# other groups in a card belong to widgets this parser does not model.
 # Format: CSS class selector.
 MARKET_GROUP_SELECTOR = ".bet-group-template"
 
@@ -92,12 +82,6 @@ MARKET_GROUP_SELECTOR = ".bet-group-template"
 # Business rule: A market's shape is the number of outcomes it renders.
 # Format: CSS class selector.
 OUTCOME_SELECTOR = ".bet-group-outcome-odd"
-
-# What: CSS selector for the label of one outcome.
-# Business rule: The label is what tells a result outcome apart from a total or
-# handicap outcome, so it is read instead of the outcome's position alone.
-# Format: CSS class selector.
-OUTCOME_LABEL_SELECTOR = ".sc-hVWoed.lbHPSl"
 
 # What: CSS selector for the decimal price inside one outcome.
 # Business rule: The price is read from this node rather than from the outcome
@@ -124,6 +108,23 @@ DRAW_LABEL = "empate"
 LINE_LABEL_PATTERN = re.compile(
     r"^(más de|menos de|over|under)\b|\d+[,.]\d+|[+-]\s?\d+(?:[,.]\d+)?$", re.IGNORECASE
 )
+
+# What: Outcome labels that answer a question instead of naming a participant.
+# Business rule: They are short enough to pass for an abbreviated name ("No" for
+# "Novak"), so they are ruled out before labels are compared with names.
+# Format: Frozenset of lowercase unaccented labels.
+ANSWER_LABELS = frozenset({"si", "no", "par", "impar"})
+
+# What: Pattern of one word of a participant name or outcome label.
+# Business rule: Labels and names are compared word by word, without punctuation.
+# Format: Regular expression matching a run of letters and digits.
+WORD_PATTERN = re.compile(r"[^\W_]+")
+
+# What: Sports whose two-way market is never the plain match result.
+# Business rule: A football match can end level, so two outcomes there are a
+# draw-no-bet or a qualification market even when they name both teams.
+# Format: Frozenset of normalized sport identifiers.
+THREE_WAY_ONLY_SPORTS = frozenset({"football"})
 
 # What: Pattern of a pre-match kickoff label.
 # Business rule: A pre-match card starts with its time, optionally preceded by a
@@ -161,6 +162,7 @@ SPORT_BY_ID = {
     "4": "ice_hockey",
     "5": "tennis",
     "6": "handball",
+    "7": "floorball",
     "9": "golf",
     "10": "boxing",
     "11": "motorsport",
@@ -171,7 +173,7 @@ SPORT_BY_ID = {
     "17": "cycling",
     "19": "snooker",
     "20": "table_tennis",
-    "21": "croquet",
+    "21": "cricket",
     "22": "darts",
     "23": "volleyball",
     "26": "water_polo",
@@ -327,9 +329,9 @@ def _clean_text(value: str | None) -> str:
     return " ".join((value or "").split())
 
 
-def _kickoff_label(card: Tag) -> tuple[str | None, str] | None:
+def _text_leaves(card: Tag) -> list[Tag]:
     """
-    Read the kickoff label from a pre-match event card.
+    List the innermost elements of a card that print text.
 
     Parameters
     ----------
@@ -338,21 +340,86 @@ def _kickoff_label(card: Tag) -> tuple[str | None, str] | None:
 
     Returns
     -------
-    tuple[str or None, str] or None
-        Day label and local time, or None when the card is not pre-match.
+    list[bs4.element.Tag]
+        Elements without child elements whose text is not empty, in page order.
 
     Note
     ----
-    The label lives in an untagged leaf element, so leaves are scanned instead
-    of a class name that would break whenever the widget restyles.
+    Winamax generates its class names anew on every site update, so a card is
+    read by where its texts stand instead of by those names.
     """
-    for node in card.find_all(True):
-        if node.find(True):
-            continue
-        match = TIME_LABEL_PATTERN.match(_clean_text(node.get_text()))
-        if match:
-            return match.group("label"), match.group("time")
+    return [
+        node
+        for node in card.find_all(True)
+        if not node.find(True) and _clean_text(node.get_text())
+    ]
+
+
+def _sibling_text(node: Tag, *, before: bool) -> str:
+    """
+    Read the text of the nearest sibling that prints any.
+
+    Parameters
+    ----------
+    node : bs4.element.Tag
+        Element whose siblings are inspected.
+    before : bool
+        Whether to look before the element instead of after it.
+
+    Returns
+    -------
+    str
+        Sibling text, or an empty string when no sibling prints any.
+    """
+    siblings = node.find_previous_siblings(True) if before else node.find_next_siblings(True)
+    texts = (_clean_text(sibling.get_text()) for sibling in siblings)
+    return next((text for text in texts if text), "")
+
+
+def _kickoff_node(card: Tag) -> Tag | None:
+    """
+    Find the element printing the kickoff time of a pre-match event card.
+
+    Parameters
+    ----------
+    card : bs4.element.Tag
+        Event card to inspect.
+
+    Returns
+    -------
+    bs4.element.Tag or None
+        Element carrying the time, or None when the card is not pre-match.
+    """
+    for node in _text_leaves(card):
+        if TIME_LABEL_PATTERN.match(_clean_text(node.get_text())):
+            return node
     return None
+
+
+def _kickoff_label(node: Tag) -> tuple[str | None, str]:
+    """
+    Read the day and time of a kickoff element.
+
+    Parameters
+    ----------
+    node : bs4.element.Tag
+        Element carrying the kickoff time.
+
+    Returns
+    -------
+    tuple[str or None, str]
+        Day label, or None when the card names none, and local time.
+
+    Note
+    ----
+    The day is printed either in front of the time or in an element of its own
+    right before it. A participant name never stands there, because the names
+    surround the block that holds both.
+    """
+    day, _, time = _clean_text(node.get_text()).rpartition(",")
+    if not day and not _sibling_text(node, before=False):
+        day = _sibling_text(node, before=True)
+    return day or None, time.strip()
 
 
 def _competition(card: Tag) -> str:
@@ -367,20 +434,22 @@ def _competition(card: Tag) -> str:
     Returns
     -------
     str
-        Competition named by the card header, or an empty string.
+        First text of the card, which its header opens with, or an empty string.
     """
-    header = card.select_one(COMPETITION_SELECTOR)
-    return _clean_text(header.get_text()) if header is not None else ""
+    leaves = _text_leaves(card)
+    return _clean_text(leaves[0].get_text()) if leaves else ""
 
 
-def _participants(card: Tag) -> tuple[str, str]:
+def _participants(kickoff: Tag, card: Tag) -> tuple[str, str]:
     """
     Read the two participant names of an event card.
 
     Parameters
     ----------
+    kickoff : bs4.element.Tag
+        Element carrying the kickoff time.
     card : bs4.element.Tag
-        Event card to inspect.
+        Event card holding that element.
 
     Returns
     -------
@@ -390,32 +459,20 @@ def _participants(card: Tag) -> tuple[str, str]:
     Raises
     ------
     WinamaxParseError
-        If the card does not name exactly two non-empty participants.
+        If the kickoff does not stand between two names.
+
+    Note
+    ----
+    The card prints the home name, the kickoff, and the away name side by side,
+    so the innermost block with a text on both sides is the kickoff's own.
     """
-    names = [_clean_text(node.get_text()) for node in card.select(PARTICIPANT_SELECTOR)]
-    if len(names) != len(SELECTIONS_2WAY):
-        raise WinamaxParseError(f"Expected two participants; got {len(names)}")
-    home, away = names
-    if not home or not away:
-        raise WinamaxParseError("An event contains an empty participant name")
-    return home, away
-
-
-def _market_group(card: Tag) -> Tag | None:
-    """
-    Read the first market group of an event card.
-
-    Parameters
-    ----------
-    card : bs4.element.Tag
-        Event card to inspect.
-
-    Returns
-    -------
-    Tag or None
-        Market group, or None when the card renders none.
-    """
-    return card.select_one(MARKET_GROUP_SELECTOR)
+    node = kickoff
+    while node is not card and node is not None:
+        home, away = _sibling_text(node, before=True), _sibling_text(node, before=False)
+        if home and away:
+            return home, away
+        node = node.parent
+    raise WinamaxParseError("The kickoff does not stand between two participants")
 
 
 def _outcome_pairs(market: Tag) -> list[tuple[str | None, Decimal | None]]:
@@ -434,19 +491,15 @@ def _outcome_pairs(market: Tag) -> list[tuple[str | None, Decimal | None]]:
 
     Note
     ----
-    A missing label or price is kept as None so the caller can compare the
-    outcome count with the market shape it expects.
+    The label is printed right before the block holding the price. A missing
+    label or price is kept as None so the caller can compare the outcome count
+    with the market shape it expects.
     """
     pairs: list[tuple[str | None, Decimal | None]] = []
     for outcome in market.select(OUTCOME_SELECTOR):
-        label = outcome.select_one(OUTCOME_LABEL_SELECTOR)
         price = outcome.select_one(PRICE_SELECTOR)
-        pairs.append(
-            (
-                _clean_text(label.get_text()) if label is not None else None,
-                _parse_price(_price_text(price)),
-            )
-        )
+        label = _sibling_text(price.parent, before=True) if price is not None else ""
+        pairs.append((label or None, _parse_price(_price_text(price))))
     return pairs
 
 
@@ -531,7 +584,103 @@ def _are_result_labels(labels: list[str | None]) -> bool:
     return all(bool(label) and not LINE_LABEL_PATTERN.search(label) for label in labels)
 
 
-def _market_shape(labels: list[str | None]) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+def _words(text: str) -> list[str]:
+    """
+    Split a name or label into comparable words.
+
+    Parameters
+    ----------
+    text : str
+        Participant name or outcome label.
+
+    Returns
+    -------
+    list[str]
+        Lowercase unaccented words without punctuation.
+    """
+    return WORD_PATTERN.findall(_sport_key(text))
+
+
+def _shortens_word(short: str, word: str) -> bool:
+    """
+    Tell whether a label word is one name word, whole or shortened.
+
+    Parameters
+    ----------
+    short : str
+        Label word.
+    word : str
+        Participant name word.
+
+    Returns
+    -------
+    bool
+        True when both start alike and the name word holds every letter of the
+        label word in order, as in ``utd`` for ``united``.
+    """
+    letters = iter(word)
+    return short[0] == word[0] and all(letter in letters for letter in short)
+
+
+def _joins_beginnings(short: str, words: list[str]) -> bool:
+    """
+    Tell whether a label word is built from the beginnings of name words.
+
+    Parameters
+    ----------
+    short : str
+        Label word, or what is left of it.
+    words : list[str]
+        Participant name words still available, in order.
+
+    Returns
+    -------
+    bool
+        True for initials and similar forms, such as ``psg`` or ``lafc``.
+    """
+    if not short:
+        return True
+    return any(
+        short.startswith(word[:size]) and _joins_beginnings(short[size:], words[index + 1 :])
+        for index, word in enumerate(words)
+        for size in range(1, len(word) + 1)
+    )
+
+
+def _names_participant(label: str, participant: str) -> bool:
+    """
+    Tell whether an outcome label names a participant.
+
+    Parameters
+    ----------
+    label : str
+        Outcome label to inspect.
+    participant : str
+        Participant name printed by the card.
+
+    Returns
+    -------
+    bool
+        True when every word of the label is a full or shortened part of the name.
+
+    Note
+    ----
+    Outcome labels may abbreviate the name ("M. Halvorsen", "Man Utd", "PSG"). A
+    word the name does not explain ("Hull o Empate") means another market.
+    """
+    words = _words(label)
+    names = _words(participant)
+    if not words or " ".join(words) in ANSWER_LABELS:
+        return False
+    return all(
+        any(_shortens_word(word, name) for name in names) or _joins_beginnings(word, names)
+        for word in words
+    )
+
+
+def _market_shape(
+    labels: list[str | None], participants: tuple[str, str] | None = None
+) -> tuple[str, tuple[tuple[str, str], ...]] | None:
     """
     Classify a market group by the outcomes it renders.
 
@@ -539,6 +688,8 @@ def _market_shape(labels: list[str | None]) -> tuple[str, tuple[tuple[str, str],
     ----------
     labels : list[str or None]
         Outcome labels of the market group, in render order.
+    participants : tuple[str, str] or None
+        Home and away names, without which no two-way market is recognized.
 
     Returns
     -------
@@ -548,50 +699,86 @@ def _market_shape(labels: list[str | None]) -> tuple[str, tuple[tuple[str, str],
     Note
     ----
     Three outcomes are a match result only when the middle one is the draw, and
-    two are a result only when neither label describes a line.
+    two are a result only when they name the home and the away participant.
     """
     if not _are_result_labels(labels):
         return None
     if len(labels) == len(SELECTIONS_1X2) and _is_draw(labels[1]):
         return MARKET_1X2, SELECTIONS_1X2
-    if len(labels) == len(SELECTIONS_2WAY):
+    if participants is None or len(labels) != len(SELECTIONS_2WAY):
+        return None
+    if all(map(_names_participant, labels, participants)):
         return MARKET_MONEYLINE, SELECTIONS_2WAY
     return None
 
 
 def _result_selections(
-    card: Tag,
+    market: Tag, participants: tuple[str, str] | None = None
 ) -> tuple[str, tuple[tuple[str, str], ...], list[Decimal]] | None:
     """
-    Read the priced result market of an event card.
+    Read one market group as a priced result market.
 
     Parameters
     ----------
-    card : bs4.element.Tag
-        Event card to read.
+    market : bs4.element.Tag
+        Market group to read.
+    participants : tuple[str, str] or None
+        Home and away names, without which no two-way market is recognized.
 
     Returns
     -------
     tuple[str, tuple[tuple[str, str], ...], list[Decimal]] or None
         Market identifier, its selections, and one price per outcome, or None
-        when the card has no complete result market.
+        when the group is not a complete result market.
 
     Note
     ----
     A market is complete when every outcome carries a usable price; anything
     else would misalign a price with the outcome it belongs to.
     """
-    market = _market_group(card)
-    if market is None:
-        return None
     pairs = _outcome_pairs(market)
     if any(price is None for _label, price in pairs):
         return None
-    shape = _market_shape([label for label, _price in pairs])
+    shape = _market_shape([label for label, _price in pairs], participants)
     if shape is None:
         return None
     market_name, selections = shape
     return market_name, selections, [price for _label, price in pairs]
+
+
+def _result_markets(
+    card: Tag, context: EventContext
+) -> list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]]:
+    """
+    Read every priced result market of an event card.
+
+    Parameters
+    ----------
+    card : bs4.element.Tag
+        Event card to read.
+    context : EventContext
+        Shared event fields holding the sport and participant names.
+
+    Returns
+    -------
+    list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]]
+        Market identifier, selections, and prices, at most one entry for the
+        three-way result and one for the two-way result.
+
+    Note
+    ----
+    When several groups have the same outcomes, the first one the card shows wins.
+    """
+    participants = (context.home_team, context.away_team)
+    by_market: dict[str, tuple[str, tuple[tuple[str, str], ...], list[Decimal]]] = {}
+    for group in card.select(MARKET_GROUP_SELECTOR):
+        priced = _result_selections(group, participants)
+        if priced is None:
+            continue
+        if priced[0] == MARKET_MONEYLINE and context.sport in THREE_WAY_ONLY_SPORTS:
+            continue
+        by_market.setdefault(priced[0], priced)
+    return list(by_market.values())
 
 
 def _selection_name(selection: str, label: str, context: EventContext) -> str:
@@ -655,15 +842,15 @@ def _event_context(
     Raises
     ------
     WinamaxParseError
-        If the card does not name exactly two participants.
+        If the card does not name two participants.
     """
     if card.select_one(IN_PLAY_SELECTOR) is not None:
         return None
-    label = _kickoff_label(card)
-    if label is None:
+    kickoff = _kickoff_node(card)
+    if kickoff is None:
         return None
-    date_label, event_time = label
-    home, away = _participants(card)
+    date_label, event_time = _kickoff_label(kickoff)
+    home, away = _participants(kickoff, card)
     return EventContext(
         sport=sport,
         competition=_competition(card),
@@ -753,7 +940,7 @@ def _event_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for the event's result market, empty when it has none.
+        Quotes for the event's result markets, empty when it has none.
 
     Raises
     ------
@@ -769,11 +956,11 @@ def _event_quotes(
     )
     if context is None:
         return []
-    priced = _result_selections(card)
-    if priced is None:
-        return []
-    market_name, selections, prices = priced
-    return _build_quotes(context, market_name, selections, prices)
+    return [
+        quote
+        for market_name, selections, prices in _result_markets(card, context)
+        for quote in _build_quotes(context, market_name, selections, prices)
+    ]
 
 
 def _group_quotes(
@@ -800,7 +987,8 @@ def _group_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for every pre-match event in the group.
+        Quotes for every pre-match event in the group, empty when its sport is
+        out of scope.
 
     Raises
     ------
@@ -808,6 +996,8 @@ def _group_quotes(
         If a card does not name exactly two participants.
     """
     sport = resolve_sport(_clean_text(wrapper.get(SPORT_ATTRIBUTE)))
+    if not is_sport_of_interest(sport):
+        return []
     source_url = _clean_text(wrapper.get(SOURCE_ATTRIBUTE)) or default_source
     quotes: list[Quote] = []
     for card in wrapper.select(CARD_SELECTOR):
@@ -874,7 +1064,8 @@ def parse_captured_events(
     if not quotes:
         raise WinamaxParseError(
             "No result-market quotes found. The capture may be empty, contain "
-            "only in-play events, or use markets this parser does not model."
+            "only in-play events or sports out of scope, or use markets this "
+            "parser does not model."
         )
     return _deduplicate(quotes)
 

@@ -41,6 +41,7 @@ from ...common_functions.constants import (
     MARKET_MONEYLINE,
 )
 from ...common_functions.models import Quote
+from ...common_functions.sports import is_sport_of_interest
 from .errors import WilliamhillError, WilliamhillParseError
 from .storage import PROVIDER, append_quotes
 
@@ -555,7 +556,8 @@ def _sport_quotes(
     -------
     tuple[list[Quote], list[str]]
         Quotes in capture order, and a description of each event that could not
-        be read, labelled with its sport.
+        be read, labelled with its sport. Both are empty for a sport the
+        project is not interested in.
 
     Raises
     ------
@@ -563,8 +565,11 @@ def _sport_quotes(
         If the entry does not name a sport and hold a document.
     """
     sport_id, document = _sport_document(entry)
+    sport = resolve_sport(sport_id)
+    if not is_sport_of_interest(sport):
+        return [], []
     context = _CompetitionContext(
-        sport=resolve_sport(sport_id),
+        sport=sport,
         competition="",
         capture=capture,
     )
@@ -649,7 +654,7 @@ def _competition_quotes(
 
 def _event_quotes(event: Any, context: _CompetitionContext) -> list[Quote]:
     """
-    Build the quotes of one event's full-match result market.
+    Build the quotes of one event's full-match result markets.
 
     Parameters
     ----------
@@ -661,7 +666,7 @@ def _event_quotes(event: Any, context: _CompetitionContext) -> list[Quote]:
     Returns
     -------
     list[Quote]
-        Quotes for the event's result market, or an empty list when the event
+        Quotes for the event's result markets, or an empty list when the event
         is not pre-match or offers no fully priced result.
 
     Raises
@@ -682,10 +687,12 @@ def _event_quotes(event: Any, context: _CompetitionContext) -> list[Quote]:
     if not candidates:
         return []
     home_team, away_team = _participants(event)
-    market = _named_result_market(candidates, home_team, away_team)
-    if market is None:
-        return []
-    return _market_quotes(market, _event_context(event, context, home_team, away_team))
+    event_context = _event_context(event, context, home_team, away_team)
+    return [
+        quote
+        for market in _named_result_markets(candidates, home_team, away_team)
+        for quote in _market_quotes(market, event_context)
+    ]
 
 
 def _result_candidates(event: dict[str, Any]) -> list[Any]:
@@ -730,13 +737,13 @@ def _carries_result_token(market: Any) -> bool:
     )
 
 
-def _named_result_market(
+def _named_result_markets(
     candidates: list[Any],
     home_team: str,
     away_team: str,
-) -> dict[str, Any] | None:
+) -> list[dict[str, Any]]:
     """
-    Select the candidate that is a fully priced result of these participants.
+    Select the candidates that are a fully priced result of these participants.
 
     Parameters
     ----------
@@ -749,14 +756,20 @@ def _named_result_market(
 
     Returns
     -------
-    dict[str, Any] or None
-        The first fully priced result market, or None when none of the
-        candidates is one.
+    list[dict[str, Any]]
+        Fully priced result markets in provider order, at most one three-way
+        and one two-way.
+
+    Note
+    ----
+    When several markets with the same outcomes qualify, the first one the
+    provider lists wins.
     """
+    by_outcomes: dict[int, dict[str, Any]] = {}
     for market in candidates:
         if _is_result_market(market, home_team, away_team):
-            return market
-    return None
+            by_outcomes.setdefault(len(market[SELECTIONS_KEY]), market)
+    return list(by_outcomes.values())
 
 
 def _event_context(

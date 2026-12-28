@@ -14,7 +14,10 @@ competition that prices matches, whose coupon lists all of its pre-match events.
 Routes are captured in menu order, and a route that answers with nothing is
 skipped so the rest of the coupon is still recorded. Requests stay sequential
 and spaced out, because the endpoint rejects a burst of requests from the same
-client, and the walk stops once the endpoint keeps refusing.
+client, and the walk stops once the endpoint keeps refusing. A route is only
+left out when the menu's own totals show it has nothing to add: a competition
+whose every event and bet an earlier coupon already returned, or the coupon of
+an outright sport that prices no competition worth visiting.
 
 Capturing stops at the JSON checkpoint: the merged payload is written verbatim
 and parsing, plus storage, are a later step that reads the file this module
@@ -24,15 +27,17 @@ returns.
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 from urllib.parse import urlsplit
 
 from playwright.sync_api import BrowserContext, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import OlybetError
 from .storage import save_raw_json
@@ -176,8 +181,39 @@ RETRY_SETTLE_MS = 1_500
 REFUSED_ROUTES_LIMIT = 5
 
 
+# What: Event state marking a pre-match event.
+# Business rule: Only pre-match events reach the quotes, so an event in play
+# never counts towards a competition being complete.
+# Format: Lowercase provider state code.
+PREMATCH_STATE = "pm"
+
+# What: Bets held per event, grouped by competition id.
+# Use case: Tells whether a competition's whole coupon was already returned.
+# Format: Dict of competition id to a dict of event id to its count of bets.
+HeldBets = dict[Any, dict[Any, int]]
+
+
 class OlybetScrapeError(OlybetError):
     """A live capture failed or returned no trustworthy payload."""
+
+
+class _CompetitionTotals(NamedTuple):
+    """
+    Size of one competition's coupon, as the menu states it.
+
+    Parameters
+    ----------
+    competition_id : Any
+        Provider competition id, shared with the competition's events.
+    events : int
+        Number of events the competition offers.
+    bets : int
+        Number of bets those events price in total.
+    """
+
+    competition_id: Any
+    events: int
+    bets: int
 
 
 def scrape_olybet(
@@ -246,7 +282,7 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
         If the entry page cannot be opened or no route returns events.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,
@@ -288,7 +324,7 @@ def _capture_pages(context: BrowserContext, url: str, timeout_ms: int) -> str:
         entry = _request_document(page, _url_key(url))
         if entry is None:
             raise OlybetScrapeError(f"Could not read the OlyBet data tree for {url}")
-        pages = _coupon_pages(page, _coupon_routes(entry))
+        pages = _coupon_pages(page, _coupon_routes(entry), _competition_totals(entry))
     finally:
         page.close()
     if not pages:
@@ -343,6 +379,7 @@ def _coupon_routes(entry: dict[str, Any]) -> list[tuple[str, str]]:
 def _coupon_pages(
     page: Page,
     routes: list[tuple[str, str]],
+    totals: dict[str, _CompetitionTotals],
 ) -> dict[str, dict[str, Any]]:
     """
     Capture every coupon the application's own menu lists.
@@ -353,6 +390,8 @@ def _coupon_pages(
         Page the capture drives.
     routes : list[tuple[str, str]]
         Coupon routes, each with the component holding its events.
+    totals : dict[str, _CompetitionTotals]
+        Menu totals keyed by competition route.
 
     Returns
     -------
@@ -363,20 +402,94 @@ def _coupon_pages(
     ----
     A coupon can be unavailable or price nothing at all; it is skipped so the
     remaining coupons are still captured, unless the endpoint refuses several in
-    a row.
+    a row. A competition already held in full is not requested again.
     """
     pages: dict[str, dict[str, Any]] = {}
+    held: HeldBets = defaultdict(dict)
     refused = 0
     for route, component_key in routes:
+        if _is_held(totals.get(route), held):
+            continue
         document = _request_document(page, route)
         if document is not None:
             refused = 0
-            pages.update(_page_payload(document, component_key))
+            captured = _page_payload(document, component_key)
+            pages.update(captured)
+            _record_held_bets(captured, held)
             continue
         refused += 1
         if refused >= REFUSED_ROUTES_LIMIT:
             break
     return pages
+
+
+def _is_held(totals: _CompetitionTotals | None, held: HeldBets) -> bool:
+    """
+    Report whether earlier coupons already returned a whole competition.
+
+    Parameters
+    ----------
+    totals : _CompetitionTotals or None
+        Menu totals of the competition, or None when the menu states none.
+    held : HeldBets
+        Bets held per event so far.
+
+    Returns
+    -------
+    bool
+        True when every event and every bet the menu counts is already held.
+
+    Note
+    ----
+    Sport coupons shorten the market list of a widely traded event, so holding
+    its events is not enough: the bets must add up too.
+    """
+    if totals is None or not totals.events or not totals.bets:
+        return False
+    events = held.get(totals.competition_id) or {}
+    return len(events) >= totals.events and sum(events.values()) >= totals.bets
+
+
+def _record_held_bets(captured: dict[str, dict[str, Any]], held: HeldBets) -> None:
+    """
+    Count the bets of every pre-match event a coupon returned.
+
+    Parameters
+    ----------
+    captured : dict[str, dict[str, Any]]
+        Component payloads of one route, keyed by that route.
+    held : HeldBets
+        Bets held per event so far; updated in place.
+    """
+    for components in captured.values():
+        for payload in components.values():
+            for event in _payload_events(payload):
+                if event.get("state") != PREMATCH_STATE:
+                    continue
+                competition_id = (event.get("competition") or {}).get("id")
+                bets = sum(len(market.get("bets") or []) for market in event.get("markets") or [])
+                held[competition_id][event.get("id")] = bets
+
+
+def _payload_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """
+    Read the event documents of one component payload.
+
+    Parameters
+    ----------
+    payload : dict[str, Any]
+        Provider component payload.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Event documents, whether listed directly or grouped into sections.
+    """
+    events = list(payload.get("events") or [])
+    for section in payload.values():
+        if isinstance(section, dict):
+            events.extend(section.get("events") or [])
+    return events
 
 
 def _request_document(page: Page, url_key: str) -> dict[str, Any] | None:
@@ -536,7 +649,8 @@ def _sport_keys(document: dict[str, Any]) -> list[str]:
     Returns
     -------
     list[str]
-        Sport routes in menu order, without duplicates.
+        Sport routes in menu order, without duplicates and without the outright
+        sports that have nothing to add.
     """
     payload = _find_component(document, SPORT_MENU_COMPONENT)
     if payload is None:
@@ -544,9 +658,37 @@ def _sport_keys(document: dict[str, Any]) -> list[str]:
     keys: list[str] = []
     for item in _menu_items(payload.get("menu") or []):
         url = _clean_url(item.get("url"))
-        if url.startswith(SPORT_ROUTE_PREFIX) and url not in keys:
+        if not url.startswith(SPORT_ROUTE_PREFIX) or url in keys:
+            continue
+        if not _sells_only_winners(item):
             keys.append(url)
     return keys
+
+
+def _sells_only_winners(sport: dict[str, Any]) -> bool:
+    """
+    Report whether a sport's coupon can only list outright winners.
+
+    Parameters
+    ----------
+    sport : dict[str, Any]
+        Menu entry of the sport, with the competitions nested below it.
+
+    Returns
+    -------
+    bool
+        True when an outright sport lists its competitions and none of them
+        prices more than a single bet.
+
+    Note
+    ----
+    An outright sport whose competition prices several bets may be selling
+    head-to-heads, such as golf's team events, so its coupon is still visited.
+    """
+    nested = list(_nested_items(sport.get("menu") or []))
+    if sport.get("id") not in OUTRIGHT_SPORT_IDS or not nested:
+        return False
+    return not any(_prices_matches(item, _clean_url(item.get("url"))) for item in nested)
 
 
 def _competition_keys(document: dict[str, Any]) -> list[str]:
@@ -575,6 +717,32 @@ def _competition_keys(document: dict[str, Any]) -> list[str]:
         for item in _nested_items(sports)
     ]
     return list(dict.fromkeys(url for item, url in routes if _prices_matches(item, url)))
+
+
+def _competition_totals(document: dict[str, Any]) -> dict[str, _CompetitionTotals]:
+    """
+    Read how many events and bets the menu counts in each competition.
+
+    Parameters
+    ----------
+    document : dict[str, Any]
+        Component document of the entry route.
+
+    Returns
+    -------
+    dict[str, _CompetitionTotals]
+        Menu totals keyed by competition route.
+    """
+    payload = _find_component(document, SPORT_MENU_COMPONENT) or {}
+    totals: dict[str, _CompetitionTotals] = {}
+    for item in _nested_items(payload.get("menu") or []):
+        url = _clean_url(item.get("url"))
+        if url.startswith(COMPETITION_ROUTE_PREFIX):
+            totals.setdefault(
+                url,
+                _CompetitionTotals(item.get("id"), item.get("nb_events") or 0, item.get("nb_bets") or 0),
+            )
+    return totals
 
 
 def _prices_matches(item: dict[str, Any], url: str) -> bool:

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from .errors import Bet365Error
 from .storage import save_raw_html
 
@@ -18,8 +20,27 @@ DEFAULT_URL = "https://www.bet365.es/#/HO/"
 
 # What: CSS selector for homepage sport-tab navigation buttons.
 # Use case: Live capture discovers tabs and their names from the rendered page.
-# Format: CSS selector for tab button elements.
-TAB_SELECTOR = "div.hcm-a nav button.rct-351fa8"
+# Business rule: Bet365 regenerates its class names, so only element names and
+# attributes are used. The first matching bar is the sport bar.
+# Format: Playwright selector for tab button elements.
+TAB_SELECTOR = "nav:has(button[aria-selected]) >> nth=0 >> button[aria-selected]"
+
+# What: CSS selector for an event row of the selected tab.
+# Business rule: Rows show their footer even while prices are suspended, so
+# readiness never depends on one tab having open prices.
+# Format: CSS selector.
+EVENT_ROW_SELECTOR = "[data-spotlight-pod] section footer"
+
+# What: Longest wait for the event rows of one tab.
+# Business rule: Some tabs have no events, so the capture moves on after this.
+# Units: Milliseconds.
+TAB_ROWS_TIMEOUT_MS = 5_000
+
+# What: Consecutive empty sport pages after which the capture stops asking.
+# Business rule: Bet365 can withhold these pages; repeating the request is not
+# acceptable, and the homepage tabs are kept either way.
+# Units: Count of pages.
+MAX_EMPTY_ROUTES = 3
 
 # What: Homepage tabs excluded from sports capture.
 # Business rule: Casino and in-play/direct pages are not public sports result tabs.
@@ -44,6 +65,27 @@ class Bet365ScrapeError(Bet365Error):
     """A live capture failed or returned no trustworthy quotes."""
 
 
+def _wait_for_event_rows(page: Page) -> None:
+    """
+    Give the selected tab time to render its events.
+
+    Parameters
+    ----------
+    page : Page
+        Homepage with a sport tab selected.
+
+    Note
+    ----
+    A tab without events is valid, so running out of time is not an error.
+    """
+    try:
+        page.locator(EVENT_ROW_SELECTOR).first.wait_for(
+            state="attached", timeout=TAB_ROWS_TIMEOUT_MS
+        )
+    except PlaywrightTimeoutError:
+        pass
+
+
 def _capture_sport_tabs(page: Page, timeout_ms: int) -> str:
     """Visit each homepage sport tab once and combine its rendered pod."""
     tab_names: list[str] = page.locator(TAB_SELECTOR).evaluate_all(
@@ -59,8 +101,8 @@ def _capture_sport_tabs(page: Page, timeout_ms: int) -> str:
     for tab_name in tab_names:
         clicked = page.evaluate(
             """name => {
-                const nav = document.querySelector('div.hcm-a nav');
-                const button = [...nav.querySelectorAll('button.rct-351fa8')]
+                const nav = document.querySelector('nav:has(button[aria-selected])');
+                const button = [...(nav?.querySelectorAll('button[aria-selected]') ?? [])]
                     .find(el => el.querySelector('span')?.textContent?.trim() === name);
                 if (!button) return false;
                 button.click();
@@ -73,7 +115,7 @@ def _capture_sport_tabs(page: Page, timeout_ms: int) -> str:
         try:
             page.wait_for_function(
                 """name => {
-                    const nav = document.querySelector('div.hcm-a nav');
+                    const nav = document.querySelector('nav:has(button[aria-selected])');
                     const selected = nav?.querySelector('button[aria-selected="true"] span');
                     return selected?.textContent?.trim() === name
                         && document.querySelector('[data-spotlight-pod] h2');
@@ -83,6 +125,7 @@ def _capture_sport_tabs(page: Page, timeout_ms: int) -> str:
             )
         except PlaywrightTimeoutError as exc:
             raise Bet365ScrapeError(f"Timed out loading homepage tab: {tab_name}") from exc
+        _wait_for_event_rows(page)
 
         pod_html = page.locator("[data-spotlight-pod]").first.evaluate(
             """(pod, name) => {
@@ -109,7 +152,7 @@ def _capture_current_tab(page: Page) -> str:
     """Capture only the currently selected homepage tab."""
     pod_html = page.locator("[data-spotlight-pod]").first.evaluate(
         """pod => {
-            const nav = document.querySelector('div.hcm-a nav');
+            const nav = document.querySelector('nav:has(button[aria-selected])');
             const name = nav?.querySelector('button[aria-selected="true"] span')?.textContent?.trim();
             if (name) pod.setAttribute('data-bet365-sport-tab', name);
             return pod.outerHTML;
@@ -149,8 +192,17 @@ def _capture_sport_routes(page: Page, timeout_ms: int) -> str:
     """Visit all discovered public sport routes and combine their DOM pods."""
     routes = _discover_sport_routes(page)
     captured_pods: list[str] = []
+    empty_routes = 0
 
     for tab_name, url in routes:
+        if empty_routes == MAX_EMPTY_ROUTES:
+            print(
+                f"WARNING: Bet365 served {MAX_EMPTY_ROUTES} sport pages in a row without "
+                "events; keeping the homepage tabs only from here.",
+                file=sys.stderr,
+            )
+            break
+        empty_routes += 1
         try:
             response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             if response is not None and response.status >= 400:
@@ -167,17 +219,18 @@ def _capture_sport_routes(page: Page, timeout_ms: int) -> str:
                     tab_name,
                 )
                 captured_pods.extend(pods)
+                empty_routes = 0
                 continue
 
             # Some accessible full-sport pages use sections directly, outside
-            # spotlight pods. Wrap the main content so the shared parser sees
+            # spotlight pods. Wrap those sections so the shared parser sees
             # the normal section markup.
             wrapped = page.evaluate(
                 """name => {
-                    const main = document.querySelector('main');
-                    if (!main) return null;
-                    const html = main.innerHTML;
-                    if (!html.includes('cpr-07')) return null;
+                    const html = [...document.querySelectorAll('section')]
+                        .filter(section => section.querySelector('footer'))
+                        .map(section => section.outerHTML).join('');
+                    if (!html) return null;
                     return '<div data-spotlight-pod="" data-bet365-sport-tab="' +
                         name.replaceAll('"', '&quot;') + '"><h2>' +
                         name.replaceAll('<', '&lt;').replaceAll('>', '&gt;') +
@@ -187,6 +240,7 @@ def _capture_sport_routes(page: Page, timeout_ms: int) -> str:
             )
             if wrapped:
                 captured_pods.append(wrapped)
+                empty_routes = 0
         except Exception:
             # A route can be unavailable, time out, or redirect. Continue with
             # the remaining public sports rather than retrying or bypassing it.
@@ -255,7 +309,7 @@ def scrape_bet365(
     """
     captured_at = datetime.now(timezone.utc)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 locale="es-ES",
@@ -269,13 +323,10 @@ def scrape_bet365(
                 response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                 if response is not None and response.status >= 400:
                     raise Bet365ScrapeError(f"Bet365 returned HTTP {response.status}")
-                page.locator("[data-spotlight-pod] div.cpr-07").first.wait_for(
-                    state="visible", timeout=timeout_ms
-                )
-                # Wait for the three prices in the first card, not for network idle:
-                # live pages maintain connections and may never become network-idle.
-                page.locator("[data-spotlight-pod] div.cpr-07 span[data-content]").first.wait_for(
-                    state="visible", timeout=timeout_ms
+                # Wait for the first event, not for network idle: live pages
+                # maintain connections and may never become network-idle.
+                page.locator(EVENT_ROW_SELECTOR).first.wait_for(
+                    state="attached", timeout=timeout_ms
                 )
                 html = (
                     _capture_all_sections(page, timeout_ms)
@@ -287,7 +338,7 @@ def scrape_bet365(
             except PlaywrightTimeoutError as exc:
                 body = page.locator("body").inner_text(timeout=5_000)
                 raise Bet365ScrapeError(
-                    "Timed out waiting for public homepage odds. No retry was attempted. "
+                    "Timed out waiting for public homepage events. No retry was attempted. "
                     f"Page excerpt: {body[:300]!r}"
                 ) from exc
             final_url = page.url

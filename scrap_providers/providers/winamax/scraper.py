@@ -12,9 +12,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
-from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import BrowserContext, Error as PlaywrightError, Page
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import WinamaxError
 from .parser import (
@@ -35,6 +37,18 @@ BASE_URL = "https://www.winamax.es"
 # one of its own, and the page the sport navigation is discovered from.
 # Format: Absolute HTTPS URL.
 DEFAULT_URL = f"{BASE_URL}/apuestas-deportivas"
+
+# What: Times the sportsbook hub is opened before the capture fails.
+# Business rule: Every sport is discovered there, so one interrupted load must
+# not cost the whole provider.
+# Units: Count of attempts.
+HUB_ATTEMPTS = 3
+
+# What: Longest wait for the betting application to start on a page.
+# Business rule: The application is several megabytes, and a busy computer needs
+# over a minute to load it; giving up earlier looks like a page without matches.
+# Units: Milliseconds.
+APPLICATION_START_TIMEOUT_MS = 90_000
 
 # What: Path prefix of the public per-sport routes.
 # Business rule: The site advertises a sport as this prefix followed by its
@@ -74,10 +88,10 @@ CAPTURE_LOCALE = "es-ES"
 CAPTURE_TIMEZONE = "Europe/Madrid"
 
 # What: Viewport asked of the captured browser.
-# Business rule: The coupon is a virtualized list, so a taller viewport renders
+# Business rule: The coupon is a virtualized list, so a tall viewport renders
 # more cards per round and shortens the scroll walk.
 # Format: Mapping of CSS pixel width and height.
-CAPTURE_VIEWPORT = {"width": 1440, "height": 1400}
+CAPTURE_VIEWPORT = {"width": 1440, "height": 4200}
 
 # What: Button labels that dismiss the cookie notice.
 # Business rule: The notice covers the coupon until it is accepted, so every
@@ -113,14 +127,14 @@ SCROLL_STEP_FRACTION = 0.9
 # Business rule: The widget renders the newly visible cards only after the
 # scroll has settled, so each round needs a moment before it is read.
 # Units: Milliseconds.
-SCROLL_PAUSE_MS = 1_500
+SCROLL_PAUSE_MS = 700
 
 # What: Greatest number of scroll rounds used on one listing.
 # Business rule: A listing is finished as soon as the page can no longer scroll,
 # so this bound only stops a page that keeps growing; the richest sports need far
 # more rounds than the first screen suggests, which is why it is generous.
 # Units: Count of rounds.
-SCROLL_ROUNDS = 60
+SCROLL_ROUNDS = 150
 
 
 class WinamaxScrapeError(WinamaxError):
@@ -191,7 +205,7 @@ def _capture_html(*, headless: bool, timeout_ms: int, homepage_only: bool) -> st
         If no configured page renders any event card.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 locale=CAPTURE_LOCALE,
@@ -275,9 +289,7 @@ def _discover_sport_ids(context: BrowserContext, timeout_ms: int) -> list[str]:
     page = context.new_page()
     page.set_default_timeout(timeout_ms)
     try:
-        if not _goto(page, DEFAULT_URL, timeout_ms):
-            raise WinamaxScrapeError(f"Winamax sportsbook hub page did not load: {DEFAULT_URL}")
-        ids = _read_sport_navigation(page, timeout_ms)
+        ids = _open_hub(page, timeout_ms)
     finally:
         page.close()
     discovered = [sport for sport in ids if sport not in EXCLUDED_SPORT_IDS]
@@ -286,7 +298,47 @@ def _discover_sport_ids(context: BrowserContext, timeout_ms: int) -> list[str]:
     return discovered
 
 
-def _read_sport_navigation(page: Page, timeout_ms: int) -> list[str]:
+def _open_hub(page: Page, timeout_ms: int) -> list[str]:
+    """
+    Open the sportsbook hub until it shows its sport navigation.
+
+    Parameters
+    ----------
+    page : Page
+        Browser page to navigate.
+    timeout_ms : int
+        Maximum wait in milliseconds for one navigation.
+
+    Returns
+    -------
+    list[str]
+        Numeric route ids advertised by the navigation, empty when it never
+        rendered.
+
+    Raises
+    ------
+    WinamaxScrapeError
+        If the hub never answered.
+
+    Note
+    ----
+    Another attempt reuses the application files the earlier one downloaded, so
+    it succeeds where the first one ran out of time.
+    """
+    answered = False
+    for _ in range(HUB_ATTEMPTS):
+        if not _goto(page, DEFAULT_URL, timeout_ms):
+            continue
+        answered = True
+        ids = _read_sport_navigation(page)
+        if ids:
+            return ids
+    if not answered:
+        raise WinamaxScrapeError(f"Winamax sportsbook hub page did not load: {DEFAULT_URL}")
+    return []
+
+
+def _read_sport_navigation(page: Page) -> list[str]:
     """
     Read the sport route ids the open page advertises.
 
@@ -294,8 +346,6 @@ def _read_sport_navigation(page: Page, timeout_ms: int) -> list[str]:
     ----------
     page : Page
         Browser page holding the navigation.
-    timeout_ms : int
-        Maximum wait in milliseconds for the navigation to appear.
 
     Returns
     -------
@@ -303,11 +353,11 @@ def _read_sport_navigation(page: Page, timeout_ms: int) -> list[str]:
         Numeric route ids advertised by the navigation, in page order.
     """
     _accept_consent(page)
-    _await_sport_navigation(page, timeout_ms)
+    _await_sport_navigation(page)
     return list(page.locator(SPORT_NAV_SELECTOR).evaluate_all(SPORT_IDS_SCRIPT))
 
 
-def _await_sport_navigation(page: Page, timeout_ms: int) -> None:
+def _await_sport_navigation(page: Page) -> None:
     """
     Wait for the sport navigation to render on the open page.
 
@@ -315,8 +365,6 @@ def _await_sport_navigation(page: Page, timeout_ms: int) -> None:
     ----------
     page : Page
         Browser page holding the navigation.
-    timeout_ms : int
-        Maximum wait in milliseconds for the navigation to appear.
 
     Note
     ----
@@ -326,7 +374,9 @@ def _await_sport_navigation(page: Page, timeout_ms: int) -> None:
     swallowed.
     """
     try:
-        page.locator(SPORT_NAV_SELECTOR).first.wait_for(state="attached", timeout=timeout_ms)
+        page.locator(SPORT_NAV_SELECTOR).first.wait_for(
+            state="attached", timeout=APPLICATION_START_TIMEOUT_MS
+        )
     except PlaywrightTimeoutError:
         return
 
@@ -383,8 +433,14 @@ def _capture_rendered_cards(page: Page, sport: str, timeout_ms: int) -> list[str
     -------
     list[str]
         One marked wrapper per captured event card, empty when none rendered.
+
+    Note
+    ----
+    The wait for cards only starts once the application runs, so a slow start is
+    not mistaken for a sport without matches.
     """
     _accept_consent(page)
+    _await_sport_navigation(page)
     if _await_cards(page, timeout_ms) == 0:
         return []
     return _marked_cards(page, sport=sport, source_url=page.url)
@@ -529,16 +585,20 @@ def _goto(page: Page, url: str, timeout_ms: int) -> bool:
     Returns
     -------
     bool
-        True when the document loaded without a client or server error.
+        True when the site answered without a client or server error.
 
     Note
     ----
     A failed navigation is reported instead of raised, because a capture keeps
-    the pages it did reach.
+    the pages it did reach. A document that is still loading when the time limit
+    passes counts as open, because the callers wait for its content themselves.
     """
     try:
-        response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        response = page.goto(url, wait_until="commit", timeout=timeout_ms)
+        page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
     except PlaywrightTimeoutError:
+        return page.url == url
+    except PlaywrightError:
         return False
     return response is None or response.status < 400
 

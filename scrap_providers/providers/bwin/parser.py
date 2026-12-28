@@ -42,6 +42,7 @@ from ...common_functions.constants import (
     SELECTIONS_2WAY,
 )
 from ...common_functions.models import Quote
+from ...common_functions.sports import is_sport_of_interest
 from .errors import BwinError, BwinParseError
 from .storage import PROVIDER, append_quotes
 
@@ -243,8 +244,10 @@ RESULT_TITLE_MARKERS = {
 }
 
 # What: Words that mark a column title as a partial-result market.
-# Business rule: A set, half, period, or single-game column is not the match
-# result, so its title disqualifies the column whatever its labels say.
+# Business rule: A set, half, period, map, or single-game column is not the match
+# result, and neither is a handicap or draw-no-bet one, so its title disqualifies
+# the column whatever its labels say. A bare "tiempo" is not listed because the
+# regular-time result is titled with it.
 # Format: Tuple of lowercase accent-free words.
 DERIVED_TITLE_MARKERS = (
     "set",
@@ -255,7 +258,29 @@ DERIVED_TITLE_MARKERS = (
     "2t",
     "jugador",
     "juego",
+    "mitad",
+    "cuarto",
+    "tercio",
+    "1er tiempo",
+    "1o tiempo",
+    "2o tiempo",
+    "primer tiempo",
+    "segundo tiempo",
+    "mapa",
+    "entrada",
+    "inning",
+    "asalto",
+    "handicap",
+    "sin empate",
+    "empate no",
 )
+
+# What: Sports whose untitled two-way column is never read as a moneyline.
+# Business rule: A football result always has a draw, so a column labelled only
+# "1" and "2" is a draw-no-bet or qualification price unless its title says
+# otherwise.
+# Format: Frozenset of normalized sport identifiers.
+DRAW_SPORTS = frozenset({"football", "futsal"})
 
 
 class GroupContext(NamedTuple):
@@ -368,14 +393,15 @@ def resolve_sport(route: str) -> str:
     Note
     ----
     An unknown route becomes a slug rather than a bare ``unknown``, so a new
-    sport stays distinguishable instead of hiding among the rest.
+    sport stays distinguishable instead of hiding among the rest. The slug joins
+    its words with underscores, as every normalized sport identifier does.
     """
     name = sport_route_name(route)
     if not name:
         return "unknown"
     if name in SPORT_BY_ROUTE:
         return SPORT_BY_ROUTE[name]
-    return "-".join(part for part in name.replace("/", " ").split() if part) or "unknown"
+    return "_".join(re.split(r"[\s/-]+", name)).strip("_") or "unknown"
 
 
 def _clean_text(value: str | None) -> str:
@@ -522,6 +548,24 @@ def _aligned_titles(titles: tuple[str, ...], count: int) -> tuple[str, ...]:
     return titles
 
 
+def _is_derived_title(title: str) -> bool:
+    """
+    Tell whether a column title names a partial-result or derived market.
+
+    Parameters
+    ----------
+    title : str
+        Market name the grid header rendered for the column.
+
+    Returns
+    -------
+    bool
+        True when the title carries a derived-market word.
+    """
+    normalized = _normalized(title)
+    return any(marker in normalized for marker in DERIVED_TITLE_MARKERS)
+
+
 def _names_result(title: str, market: str) -> bool:
     """
     Tell whether a column title names the full-match result market.
@@ -538,9 +582,9 @@ def _names_result(title: str, market: str) -> bool:
     bool
         True when the title names that market and no partial-result market.
     """
-    normalized = _normalized(title)
-    if any(marker in normalized for marker in DERIVED_TITLE_MARKERS):
+    if _is_derived_title(title):
         return False
+    normalized = _normalized(title)
     return any(marker in normalized for marker in RESULT_TITLE_MARKERS.get(market, ()))
 
 
@@ -574,6 +618,41 @@ def _column_market(
     if title and not _names_result(title, market[0]):
         return None
     return market
+
+
+def _is_ambiguous_untitled(
+    index: int, market: str, context: GroupContext
+) -> bool:
+    """
+    Tell whether an untitled result column may price something else.
+
+    Parameters
+    ----------
+    index : int
+        Position of the column in the group.
+    market : str
+        Normalized market identifier the column labels suggest.
+    context : GroupContext
+        Shared group fields holding the column labels and titles.
+
+    Returns
+    -------
+    bool
+        True when the column cannot be trusted as the full-match result.
+
+    Note
+    ----
+    Without a title of its own, a column is told from a set winner or a
+    draw-no-bet price only by what surrounds it. It is refused when the group
+    recorded a derived title it could belong to, when another column carries the
+    same labels, or when the sport cannot have a two-way result.
+    """
+    if any(_is_derived_title(title) for title in context.titles):
+        return True
+    if market == MARKET_MONEYLINE and context.sport in DRAW_SPORTS:
+        return True
+    labels = [tuple(_normalized(label) for label in column) for column in context.columns]
+    return labels.count(labels[index]) > 1
 
 
 def _market_by_name(label: str) -> tuple[str, tuple[tuple[str, str], ...]] | None:
@@ -616,8 +695,11 @@ def _grid_pairs(
     pairs: list[tuple[Tag, tuple[str, tuple[tuple[str, str], ...]]]] = []
     for index, group in enumerate(groups):
         market = _column_market(context.columns[index], titles[index])
-        if market is not None:
-            pairs.append((group, market))
+        if market is None:
+            continue
+        if not titles[index] and _is_ambiguous_untitled(index, market[0], context):
+            continue
+        pairs.append((group, market))
     return pairs
 
 
@@ -1014,15 +1096,19 @@ def _group_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for every pre-match event in the group.
+        Quotes for every pre-match event in the group, empty when its sport is
+        out of scope.
 
     Raises
     ------
     BwinParseError
         If an event row does not name exactly two participants.
     """
+    sport = resolve_sport(_clean_text(wrapper.get(SPORT_ATTRIBUTE)))
+    if not is_sport_of_interest(sport):
+        return []
     context = GroupContext(
-        sport=resolve_sport(_clean_text(wrapper.get(SPORT_ATTRIBUTE))),
+        sport=sport,
         competition=_group_competition(wrapper),
         source_url=_clean_text(wrapper.get(SOURCE_ATTRIBUTE)) or default_source,
         columns=_group_columns(wrapper),
@@ -1087,7 +1173,8 @@ def parse_captured_events(
     if not quotes:
         raise BwinParseError(
             "No result-market quotes found. The capture may be empty, contain "
-            "only in-play events, or use markets this parser does not model."
+            "only in-play events or sports out of scope, or use markets this "
+            "parser does not model."
         )
     return _deduplicate(quotes)
 

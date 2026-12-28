@@ -13,6 +13,10 @@ One document only covers a page of one day, so a coupon is scrolled until the
 app has requested every page, and every further day the provider reports events
 for is opened through the coupon's own day route.
 
+Only the first coupon is loaded as a page. The others are shown inside the
+running application, and one is loaded in full only when the application does
+not confirm that it requested that coupon's own documents to the last page.
+
 Capturing stops at the JSON checkpoint: the documents of every coupon are
 written verbatim, and parsing plus storage are a later step that reads the file
 this module returns.
@@ -31,7 +35,7 @@ from playwright.sync_api import BrowserContext, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
-from ...common_functions.browser import skip_heavy_resources
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import WilliamhillError
 from .storage import save_raw_json
@@ -107,11 +111,28 @@ OUTRIGHTS_ROUTE_MARKER = "/competiciones"
 # Units: Milliseconds.
 COUPON_WAIT_MS = 20_000
 
+# What: Maximum wait for the running app to request another coupon's document.
+# Business rule: The running app asks within a second, and a coupon it does not
+# ask for is loaded in full, so a long wait would only delay that load.
+# Units: Milliseconds.
+IN_APP_WAIT_MS = 6_000
+
+# What: JavaScript function that opens an address inside the running application.
+# Business rule: The application listens to address changes, exactly as it does
+# for the browser's own back and forward buttons.
+# Format: JavaScript arrow function taking a sportsbook address.
+OPEN_IN_APP_SCRIPT = """
+(address) => {
+    history.pushState({}, '', address);
+    dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+}
+"""
+
 # What: Step of the wait for a coupon's matches document.
 # Business rule: Polling lets the walk leave a coupon as soon as its document
 # arrives instead of sleeping a fixed settle time per sport.
 # Units: Milliseconds.
-COUPON_POLL_MS = 500
+COUPON_POLL_MS = 100
 
 # What: Provider day code to the day segment of a coupon route.
 # Business rule: The provider reports which days hold events by code while its
@@ -154,16 +175,22 @@ REQUEST_DAY_PATTERN = re.compile(r"[?&]day=(?P<day>[a-z]+)")
 # Units: CSS pixels.
 PAGE_SCROLL_PX = 20_000
 
-# What: Greatest number of polls without a new page that end a coupon.
+# What: Greatest number of scrolls without a new page that end a coupon.
 # Business rule: A page that never arrives must not stall the walk.
+# Units: Count of scrolls.
+PAGE_SCROLLS = 30
+
+# What: Number of polls a scroll is given to bring the next page.
+# Business rule: The end of a coupon can still be rendering when it is scrolled
+# to, so the scroll is repeated when no page follows it.
 # Units: Count of polls.
-PAGE_POLLS = 30
+SCROLL_POLLS = 5
 
 # What: Number of polls an empty coupon is given to move on to its next day.
 # Business rule: The app leaves a day without events by itself shortly after its
 # empty document arrives.
 # Units: Count of polls.
-EMPTY_DAY_POLLS = 12
+EMPTY_DAY_POLLS = 60
 
 # What: Distance scrolled back before the end of a coupon is reached again.
 # Business rule: The app only notices the end of a coupon when it comes into
@@ -252,6 +279,7 @@ class _CouponWalk:
         self.timeout_ms = timeout_ms
         self.sports: list[dict[str, Any]] = []
         self.navigation: dict[str, Any] = {}
+        self._visited_sports: set[str] = set()
 
     def walk(self) -> None:
         """
@@ -297,10 +325,12 @@ class _CouponWalk:
         """
         documents = self._capture_day(url)
         landing_url = self.page.url
+        sport_id = _requested_sport(documents[-1]["url"]) if documents else ""
         for day in _remaining_days(documents):
-            self._capture_day(_day_url(landing_url, day))
+            self._capture_day(_day_url(landing_url, day), sport_id, day)
+        self._visited_sports.add(sport_id)
 
-    def _capture_day(self, url: str) -> list[dict[str, Any]]:
+    def _capture_day(self, url: str, sport_id: str = "", day: str = "") -> list[dict[str, Any]]:
         """
         Capture the documents one coupon route requests.
 
@@ -308,6 +338,10 @@ class _CouponWalk:
         ----------
         url : str
             Coupon route to open.
+        sport_id : str
+            Provider sport id the route belongs to, empty when not known yet.
+        day : str
+            Provider day code the route names, empty for a landing route.
 
         Returns
         -------
@@ -319,7 +353,7 @@ class _CouponWalk:
         A route that requested nothing is opened again, because one failed load
         would otherwise lose a whole day of a sport.
         """
-        responses: list[dict[str, Any]] = []
+        responses = self._show_documents(url, sport_id, day)
         for _ in range(ROUTE_ATTEMPTS):
             responses = responses or self._request_documents(url)
         for response in responses:
@@ -327,6 +361,73 @@ class _CouponWalk:
             if entry is not None:
                 self.sports.append(entry)
         return responses
+
+    def _show_documents(self, url: str, sport_id: str, day: str) -> list[dict[str, Any]]:
+        """
+        Show one coupon route inside the running application.
+
+        Parameters
+        ----------
+        url : str
+            Coupon route to show.
+        sport_id : str
+            Provider sport id the route belongs to, empty when not known yet.
+        day : str
+            Provider day code the route names, empty for a landing route.
+
+        Returns
+        -------
+        list[dict[str, Any]]
+            Captured responses in arrival order, empty when the coupon has to be
+            loaded in full.
+
+        Note
+        ----
+        Nothing is shown before the landing coupon has loaded the application.
+        """
+        if not self.sports:
+            return []
+        responses: list[dict[str, Any]] = []
+        listener = _record_matches(responses)
+        self.page.on("response", listener)
+        try:
+            self.page.evaluate(OPEN_IN_APP_SCRIPT, url)
+            _settle(self.page, responses, IN_APP_WAIT_MS)
+            _load_every_page(self.page, responses)
+        except PlaywrightError:
+            return []
+        finally:
+            self.page.remove_listener("response", listener)
+        if _has_more(responses) or not self._is_own_coupon(responses, sport_id, day):
+            return []
+        return responses
+
+    def _is_own_coupon(
+        self, responses: list[dict[str, Any]], sport_id: str, day: str
+    ) -> bool:
+        """
+        Report whether every document belongs to the coupon that was shown.
+
+        Parameters
+        ----------
+        responses : list[dict[str, Any]]
+            Responses captured while the coupon was shown.
+        sport_id : str
+            Provider sport id the route belongs to, empty when not known yet.
+        day : str
+            Provider day code the route names, empty for a landing route.
+
+        Returns
+        -------
+        bool
+            True when all documents name one sport, which is the given one or one
+            the walk has not visited, and the given day if there is one.
+        """
+        sports = {_requested_sport(response["url"]) for response in responses}
+        days = {_requested_day(response["url"]) for response in responses}
+        if day:
+            return sports == {sport_id} and days == {day}
+        return len(sports) == 1 and not sports & (self._visited_sports | {""})
 
     def _request_documents(self, url: str) -> list[dict[str, Any]]:
         """
@@ -354,7 +455,7 @@ class _CouponWalk:
             self.page.on("response", listener)
         try:
             self.page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
-            _settle(self.page, responses)
+            _settle(self.page, responses, COUPON_WAIT_MS)
             _load_every_page(self.page, responses)
         except PlaywrightError:
             return responses
@@ -431,14 +532,13 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
         If the landing coupon cannot be opened or no sport requests events.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,
                 viewport=COUPON_VIEWPORT_SIZE,
                 **COUPON_CONTEXT_SETTINGS,
             )
-            skip_heavy_resources(context)
             return _walk_coupons(context, url, timeout_ms)
         finally:
             browser.close()
@@ -556,7 +656,7 @@ def _record_navigation(holder: dict[str, Any]) -> Callable[[Any], None]:
     return listener
 
 
-def _settle(page: Page, responses: list[dict[str, Any]]) -> None:
+def _settle(page: Page, responses: list[dict[str, Any]], wait_ms: int) -> None:
     """
     Wait until a coupon requests a matches document that holds events.
 
@@ -566,26 +666,51 @@ def _settle(page: Page, responses: list[dict[str, Any]]) -> None:
         Page the capture drives.
     responses : list[dict[str, Any]]
         Mutable list the matches listener appends the documents to.
+    wait_ms : int
+        Maximum wait in milliseconds for the document.
 
     Note
     ----
     A coupon that routes to outrights never requests a matches document, so its
     wait ends as soon as that route is recognised. A coupon without events today
     moves on to its next day by itself, so an empty document only ends the wait
-    after a short grace.
+    after a short grace, or at once when its calendar holds no event on any day.
     """
     waited = 0
     empty_polls = 0
-    while waited < COUPON_WAIT_MS:
+    while waited < wait_ms:
         page.wait_for_timeout(COUPON_POLL_MS)
         waited += COUPON_POLL_MS
         if _is_outrights_coupon(page.url):
             return
         if responses and responses[-1]["document"].get(COMPETITIONS_KEY):
             return
+        if responses and _states_no_events(responses[-1]["document"]):
+            return
         empty_polls += bool(responses)
         if empty_polls >= EMPTY_DAY_POLLS:
             return
+
+
+def _states_no_events(document: dict[str, Any]) -> bool:
+    """
+    Report whether a document states that its sport has no event on any day.
+
+    Parameters
+    ----------
+    document : dict[str, Any]
+        Captured matches document.
+
+    Returns
+    -------
+    bool
+        True when the document lists no competition and its day calendar counts
+        zero events on every day. A missing calendar or count states nothing.
+    """
+    calendar = document.get("availableDays")
+    if not calendar or document.get(COMPETITIONS_KEY):
+        return False
+    return all(entry.get("events") == 0 for entry in calendar)
 
 
 def _load_every_page(page: Page, responses: list[dict[str, Any]]) -> None:
@@ -639,13 +764,14 @@ def _load_next_page(page: Page, responses: list[dict[str, Any]]) -> bool:
         True when the app requested a further document.
     """
     known = len(responses)
-    for _ in range(PAGE_POLLS):
+    for _ in range(PAGE_SCROLLS):
         page.mouse.wheel(0, SCROLL_BACK_PX)
         page.wait_for_timeout(SCROLL_BACK_SETTLE_MS)
         page.mouse.wheel(0, PAGE_SCROLL_PX)
-        page.wait_for_timeout(COUPON_POLL_MS)
-        if len(responses) > known:
-            return True
+        for _ in range(SCROLL_POLLS):
+            page.wait_for_timeout(COUPON_POLL_MS)
+            if len(responses) > known:
+                return True
     return False
 
 
@@ -704,6 +830,24 @@ def _requested_day(url: str) -> str:
     """
     match = REQUEST_DAY_PATTERN.search(url)
     return match.group("day") if match else ""
+
+
+def _requested_sport(url: str) -> str:
+    """
+    Read the sport a matches request asked for.
+
+    Parameters
+    ----------
+    url : str
+        URL of the captured matches request.
+
+    Returns
+    -------
+    str
+        Provider sport id, or an empty string when the request names none.
+    """
+    match = SPORT_ID_PATTERN.search(url)
+    return match.group("sport_id") if match else ""
 
 
 def _day_url(url: str, day: str) -> str:

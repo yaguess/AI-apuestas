@@ -11,9 +11,13 @@ currently prices:
 
 A result market is recognised by its outcomes rather than by a market id,
 because the id changes per sport: the two priced outcomes must name the two
-opponents, and a three-way result must also carry a draw in the middle. Every
-market is published for several periods (full time, first half, quarters), so
-the full-match period is selected from the market's own period metadata.
+opponents, and a three-way result must also carry a draw in the middle. The
+market label must also be a known result label, because side markets such as the
+cricket toss name the two opponents too. Every market is published for several
+periods (full time, first half, quarters), so the full-match period is selected
+from the market's own period metadata.
+
+Only the sports the project is interested in are emitted.
 
 Spread, total, and double-chance markets are skipped: they either carry a line
 value the schema does not model, or they are not a result market.
@@ -33,6 +37,7 @@ from ...common_functions.constants import (
     MARKET_MONEYLINE,
 )
 from ...common_functions.models import Quote
+from ...common_functions.sports import SPORTS_OF_INTEREST, is_sport_of_interest
 from .errors import DafabetError, DafabetParseError
 from .storage import PROVIDER, append_quotes
 
@@ -42,12 +47,27 @@ from .storage import PROVIDER, append_quotes
 # Format: IANA timezone name.
 EVENT_TIMEZONE = "Europe/Madrid"
 
-# What: Period operator marking the full match.
-# Business rule: A market is published once per period, and only the period
-# whose operator is this value covers the whole match; halves, quarters, and
-# sets carry other operators.
+# What: Period operator marking the sport's main period.
+# Business rule: The main period always covers the whole match. Halves,
+# quarters, and innings carry other operators, but so does regular time in the
+# sports whose main period includes overtime.
 # Format: Integer period-type operator.
 FULL_PERIOD_OP = 1
+
+# What: Period abbreviations covering the match without overtime.
+# Business rule: Ice hockey and handball publish their 1X2 under these periods
+# with a non-main operator. A three-way result there is the full-match 1X2, but
+# a two-way one refunds the draw, so it is not a moneyline.
+# Format: Frozenset of uppercase provider period abbreviations.
+REGULAR_TIME_PERIODS = frozenset({"FT", "RT", "60", "80"})
+
+# What: Labels of the markets that settle on the match result.
+# Business rule: Other markets, such as the cricket toss, also price the two
+# participants, so the outcomes alone do not identify a result.
+# Format: Frozenset of lowercase provider market labels.
+RESULT_MARKET_LABELS = frozenset(
+    {"resultado", "h2h", "to win the fight", "to win the bout"}
+)
 
 # What: Draw label used by the provider's result markets.
 # Business rule: Three-way results are recognised by an outcome labelled with
@@ -403,7 +423,7 @@ def _event_quotes(
     capture: _CaptureContext,
 ) -> list[Quote]:
     """
-    Build the quotes of one event's full-match result market.
+    Build the quotes of one event's full-match result markets.
 
     Parameters
     ----------
@@ -415,20 +435,21 @@ def _event_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for the event's result market, or an empty list when the event
-        offers no fully priced result.
+        Quotes for the event's result markets, or an empty list when the event
+        offers no fully priced result or its sport is out of scope.
 
     Raises
     ------
     DafabetParseError
-        If the event does not name exactly two participants.
+        If an event in scope does not name exactly two participants.
     """
-    home_team, away_team = _participants(event)
-    market = _result_market(event, home_team, away_team)
-    if market is None:
+    sport = _event_sport(event)
+    if not is_sport_of_interest(sport):
         return []
+    home_team, away_team = _participants(event)
+    markets = _result_markets(event, home_team, away_team)
     context = _EventContext(
-        sport=resolve_sport(event.get("sportCode") or "", _path_labels(event)),
+        sport=sport,
         competition=_competition(event),
         event_name=f"{home_team} v {away_team}",
         home_team=home_team,
@@ -439,7 +460,36 @@ def _event_quotes(
         captured_at=capture.captured_at,
         raw_file=capture.raw_file,
     )
-    return _market_quotes(market, context)
+    return [quote for market in markets for quote in _market_quotes(market, context)]
+
+
+def _event_sport(event: dict[str, Any]) -> str:
+    """
+    Resolve the normalized sport of an event.
+
+    Parameters
+    ----------
+    event : dict[str, Any]
+        One captured event document.
+
+    Returns
+    -------
+    str
+        Stable sport identifier.
+
+    Note
+    ----
+    The breadcrumb labels are Spanish, so an unknown code is first resolved from
+    the English route slug of the sport level, such as ``2100-ice-hockey``.
+    """
+    code = _clean_text(event.get("sportCode")).upper()
+    if code not in SPORT_BY_CODE and code != AMBIGUOUS_SPORT_CODE:
+        paths = event.get("eventPaths") or [{}]
+        route = _clean_text(paths[0].get("slug")).lower()
+        sport = route.partition("-")[2].replace("-", "_")
+        if sport in SPORTS_OF_INTEREST:
+            return sport
+    return resolve_sport(code, _path_labels(event))
 
 
 def _participants(event: dict[str, Any]) -> tuple[str, str]:
@@ -474,13 +524,13 @@ def _participants(event: dict[str, Any]) -> tuple[str, str]:
     return names[0], names[1]
 
 
-def _result_market(
+def _result_markets(
     event: dict[str, Any],
     home_team: str,
     away_team: str,
-) -> dict[str, Any] | None:
+) -> list[dict[str, Any]]:
     """
-    Select the full-match result market of an event.
+    Select the full-match result markets of an event.
 
     Parameters
     ----------
@@ -493,27 +543,52 @@ def _result_market(
 
     Returns
     -------
-    dict[str, Any] or None
-        The result market covering the whole match, or None when the event
-        offers none that is fully priced.
+    list[dict[str, Any]]
+        The fully priced markets covering the whole match, at most one
+        three-way and one two-way result.
 
     Note
     ----
     The market id differs per sport, so candidates are recognised by their
-    outcome labels. When several periods qualify, the full-match period wins,
-    and only then does outcome count break the tie.
+    labels. When several markets with the same outcomes qualify, the main period
+    wins, and then the provider's own order.
     """
     candidates = [
         market
         for market in event.get("markets") or []
         if _is_result_candidate(market, home_team, away_team)
+        and _covers_full_match(market)
     ]
-    if not candidates:
-        return None
-    full_period = [m for m in candidates if _period_op(m) == FULL_PERIOD_OP]
-    pool = full_period or candidates
-    pool.sort(key=lambda m: (_period_op(m), -len(m.get("outcomes") or [])))
-    return pool[0]
+    candidates.sort(key=_period_op)
+    by_outcomes: dict[int, dict[str, Any]] = {}
+    for market in candidates:
+        by_outcomes.setdefault(len(market["outcomes"]), market)
+    return list(by_outcomes.values())
+
+
+def _covers_full_match(market: dict[str, Any]) -> bool:
+    """
+    Report whether a result market settles on the whole match.
+
+    Parameters
+    ----------
+    market : dict[str, Any]
+        One captured result market document.
+
+    Returns
+    -------
+    bool
+        True for a three-way result of the main period or of regular time, and
+        for a two-way result of a main period that is not regular time only.
+    """
+    period = market.get("period") or {}
+    regular_time = (
+        _clean_text(period.get("fullAbbreviation")).upper() in REGULAR_TIME_PERIODS
+    )
+    main_period = _period_op(market) == FULL_PERIOD_OP
+    if len(market.get("outcomes") or []) == MAX_OUTCOMES:
+        return main_period or regular_time
+    return main_period and not regular_time
 
 
 def _is_result_candidate(
@@ -536,9 +611,12 @@ def _is_result_candidate(
     Returns
     -------
     bool
-        True when the market has two or three priced outcomes that name both
-        participants, and carries a draw only when it has three outcomes.
+        True when the market has a result label and two or three priced outcomes
+        that name both participants, and carries a draw only when it has three
+        outcomes.
     """
+    if _clean_text(market.get("description")).lower() not in RESULT_MARKET_LABELS:
+        return False
     outcomes = _priced_outcomes(market)
     if outcomes is None:
         return False

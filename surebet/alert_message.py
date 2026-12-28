@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Sequence
 
 from surebet.calc import rounded_stakes
+from surebet.event_details import event_lines, link_line
 from surebet.find_arbitrage import TOTAL_STAKE
 
 # What: Age above which the oldest odds of an opportunity are flagged.
@@ -71,6 +72,33 @@ def format_age(minutes: int | None) -> str:
     return f"Oldest odds: {text} old"
 
 
+def bet_lines(opportunity: dict, stakes: dict[str, Decimal]) -> list[str]:
+    """
+    Describe each bet with its amount followed by where to place it.
+
+    Parameters
+    ----------
+    opportunity : dict
+        JSON-safe opportunity record.
+    stakes : dict[str, Decimal]
+        Euros to bet on each outcome.
+
+    Returns
+    -------
+    list[str]
+        One bet line per outcome, each followed by its link when known.
+    """
+    lines: list[str] = []
+    for selection, (odds, provider) in opportunity["best"].items():
+        lines.append(
+            f"  {selection}: {Decimal(odds):.2f} @ {provider} → bet {stakes[selection]:.1f} €"
+        )
+        link = link_line(opportunity.get("sites", []), provider)
+        if link:
+            lines.append(f"    {link}")
+    return lines
+
+
 def format_opportunity(opportunity: dict, now: datetime) -> str:
     """
     Format one opportunity as a text block.
@@ -96,11 +124,9 @@ def format_opportunity(opportunity: dict, now: datetime) -> str:
         f"{roi * 100:.2f}%",
         f"{opportunity['home'].title()} v {opportunity['away'].title()}",
         f"{opportunity['sport'].replace('_', ' ')} / {opportunity['market']}",
+        *event_lines(opportunity.get("sites", [])),
     ]
-    lines.extend(
-        f"  {selection}: {Decimal(odds):.2f} @ {provider} → bet {stakes[selection]:.1f} €"
-        for selection, (odds, provider) in opportunity["best"].items()
-    )
+    lines.extend(bet_lines(opportunity, stakes))
     lines.append(
         f"{TOTAL_STAKE} € returns at least {payout:.2f} € "
         f"({(payout / TOTAL_STAKE - 1) * 100:+.2f}%)"
@@ -140,6 +166,38 @@ def build_run_summary(
     return ["\n".join(header)] + [
         format_opportunity(opportunity, now) for opportunity in opportunities
     ]
+
+
+def build_progress_summary(
+    opportunities: Sequence[dict],
+    finished: int,
+    total: int,
+    now: datetime,
+) -> list[str]:
+    """
+    Build the text blocks describing a run that is still capturing.
+
+    Parameters
+    ----------
+    opportunities : Sequence[dict]
+        JSON-safe opportunity records found so far, best first.
+    finished : int
+        Number of providers whose capture has ended.
+    total : int
+        Number of providers in the run.
+    now : datetime
+        Timezone-aware current time, in the timezone to display.
+
+    Returns
+    -------
+    list[str]
+        Header block followed by one block per opportunity.
+    """
+    header = (
+        f"Run in progress {now:%d/%m %H:%M} ({finished}/{total} sites)\n"
+        f"Opportunities so far: {len(opportunities)}"
+    )
+    return [header] + [format_opportunity(opportunity, now) for opportunity in opportunities]
 
 
 def list_events(title: str, opportunities: Sequence[dict]) -> list[str]:

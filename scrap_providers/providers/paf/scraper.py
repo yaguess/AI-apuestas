@@ -24,6 +24,7 @@ from playwright.sync_api import BrowserContext, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import PafError
 from .storage import save_raw_json
@@ -72,15 +73,27 @@ COUPON_VIEWPORT = {"width": 1440, "height": 1200}
 
 # What: Settling time after the sportsbook entry page opens.
 # Business rule: The app resolves consent and then its sport navigation, so the
-# capture waits once instead of polling for the links.
+# links are first read after this rest.
 # Units: Milliseconds.
 LANDING_SETTLE_MS = 9_000
 
+# What: Longest extra wait for the sport navigation to finish rendering.
+# Business rule: On a busy computer the navigation arrives late or in parts, and
+# reading it early silently loses whole sports.
+# Units: Milliseconds.
+NAVIGATION_TIMEOUT_MS = 45_000
+
+# What: Interval between two readings of the sport navigation.
+# Business rule: Two equal readings mean that the navigation is complete.
+# Units: Milliseconds.
+NAVIGATION_POLL_MS = 1_500
+
 # What: Longest time to wait for a sport hub to request its listing.
 # Business rule: A hub that serves no events makes no request at all, so the
-# capture moves on rather than failing the whole run.
+# capture moves on rather than failing the whole run. The wait ends as soon as
+# the listing arrives, so only empty hubs cost all of it.
 # Units: Milliseconds.
-HUB_RESPONSE_TIMEOUT_MS = 8_000
+HUB_RESPONSE_TIMEOUT_MS = 20_000
 
 # What: Settling time after a hub listing arrives.
 # Business rule: A hub can request a second listing for its headline
@@ -165,7 +178,7 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
         If the sportsbook cannot be opened or no hub requests a listing.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,
@@ -204,7 +217,7 @@ def _capture_sports(context: BrowserContext, url: str, timeout_ms: int) -> str:
     page.set_default_timeout(timeout_ms)
     try:
         _open_landing(page, url, timeout_ms)
-        slugs = _sport_slugs(page)
+        slugs = _await_sport_slugs(page)
         if not slugs:
             raise PafScrapeError("No public sport hubs were discovered")
         sports = _collect_sports(page, slugs, url, timeout_ms)
@@ -238,6 +251,31 @@ def _open_landing(page: Page, url: str, timeout_ms: int) -> None:
     except PlaywrightError as exc:
         raise PafScrapeError(f"Could not open the PAF sportsbook {url}: {exc}") from exc
     page.wait_for_timeout(LANDING_SETTLE_MS)
+
+
+def _await_sport_slugs(page: Page) -> list[str]:
+    """
+    Read the sport navigation once it has stopped growing.
+
+    Parameters
+    ----------
+    page : Page
+        Page rendering the sport navigation.
+
+    Returns
+    -------
+    list[str]
+        Provider sport slugs, empty when no navigation rendered in time.
+    """
+    slugs = _sport_slugs(page)
+    waited = 0
+    while waited < NAVIGATION_TIMEOUT_MS:
+        page.wait_for_timeout(NAVIGATION_POLL_MS)
+        waited += NAVIGATION_POLL_MS
+        previous, slugs = slugs, _sport_slugs(page)
+        if slugs and slugs == previous:
+            break
+    return slugs
 
 
 def _sport_slugs(page: Page) -> list[str]:

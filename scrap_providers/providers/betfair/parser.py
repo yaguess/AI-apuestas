@@ -35,6 +35,7 @@ from ...common_functions.constants import (
     MARKET_MONEYLINE,
 )
 from ...common_functions.models import Quote
+from ...common_functions.sports import is_sport_of_interest
 from .errors import BetfairError, BetfairParseError
 from .storage import PROVIDER, append_quotes
 
@@ -451,7 +452,7 @@ def _card_quotes(card: Any, capture: _CaptureContext) -> list[Quote]:
     -------
     list[Quote]
         Quotes for the card's result market, or an empty list when the card
-        publishes no fully priced result.
+        publishes no fully priced result or its sport is out of scope.
 
     Raises
     ------
@@ -460,6 +461,9 @@ def _card_quotes(card: Any, capture: _CaptureContext) -> list[Quote]:
     """
     if not isinstance(card, dict):
         raise BetfairParseError("Card must be a JSON object")
+    sport = _sport(card)
+    if not is_sport_of_interest(sport):
+        return []
     market = _market_node(card)
     if not _is_result_market(market):
         return []
@@ -468,7 +472,7 @@ def _card_quotes(card: Any, capture: _CaptureContext) -> list[Quote]:
         return []
     home_team, away_team = _participants(card)
     context = _EventContext(
-        sport=_sport(card),
+        sport=sport,
         competition=_competition(card),
         event_name=f"{home_team}{EVENT_NAME_SEPARATOR}{away_team}",
         home_team=home_team,
@@ -549,7 +553,8 @@ def _priced_outcomes(market: dict[str, Any]) -> dict[str, dict[str, Any]] | None
     ----
     A runner without a declared result role, without a current price, suspended,
     withdrawn, or carrying a line makes the whole market unusable rather than
-    partial.
+    partial. So does a declared draw that is not priced, because the rest of a
+    three-way result is not a moneyline.
     """
     roles = _declared_roles(market)
     outcomes: dict[str, dict[str, Any]] = {}
@@ -558,6 +563,9 @@ def _priced_outcomes(market: dict[str, Any]) -> dict[str, dict[str, Any]] | None
         if not _is_priced_outcome(runner, selection, outcomes):
             return None
         outcomes[str(selection)] = runner
+    declared = {SELECTION_BY_RESULT_TYPE.get(role) for role in roles.values()}
+    if DRAW_SELECTION in declared and DRAW_SELECTION not in outcomes:
+        return None
     return outcomes if frozenset(outcomes) in RESULT_SELECTIONS else None
 
 
@@ -976,9 +984,10 @@ def _slugify(value: str) -> str:
     Returns
     -------
     str
-        Lowercase hyphen-separated slug, or ``unknown`` when nothing is left.
+        Lowercase underscore-separated slug, the form the shared sport
+        identifiers use, or ``unknown`` when nothing is left.
     """
-    slug = "-".join(part for part in value.replace("/", " ").split() if part)
+    slug = "_".join(part for part in value.replace("/", " ").split() if part)
     return slug or "unknown"
 
 

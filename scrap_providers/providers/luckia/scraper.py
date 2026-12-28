@@ -31,7 +31,9 @@ from playwright.sync_api import BrowserContext, Frame, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
+from ...common_functions.sports import is_sport_of_interest
 from .errors import LuckiaError
 from .parser import (
     CATALOGUE_ATTRIBUTE,
@@ -111,6 +113,13 @@ SPORT_PAGE_PATTERN = re.compile(r"^/apuestas/(?P<slug>[a-z0-9-]+)/$")
 # publishes no price at all, so neither is a pre-match coupon surface.
 # Format: Frozen set of lowercase provider route slugs.
 EXCLUDED_SPORT_SLUGS = frozenset({"en-vivo", "resultados"})
+
+# What: Pattern of a sportsbook route that ends in a node identifier.
+# Business rule: The app addresses a sport hub and a competition by the number
+# that closes its route, and the slugs before it vary between the operator's
+# pages and the app's own menu, so two routes are compared by that number.
+# Format: Regular expression with the named group node.
+NODE_ROUTE_PATTERN = re.compile(r"apuestas/(?:[a-z0-9-]+/)+?(?P<node>\d+)/")
 
 # What: Navigation slug the app gives a single event.
 # Business rule: The app publishes one link per event as well as one per
@@ -196,11 +205,17 @@ class CouponRead(NamedTuple):
     routes : dict[str, list[CompetitionRoute]]
         Competition routes per provider sport slug, from the coupon's own
         navigation, each with the label that navigation gives it.
+    menu : frozenset[str]
+        Node identifiers the app's own sport menu lists, empty when unread.
+    node : str
+        Node identifier of the coupon the app served, empty for its home page.
     """
 
     rows: list[str]
     catalogue: dict[str, str]
     routes: dict[str, list[CompetitionRoute]]
+    menu: frozenset[str] = frozenset()
+    node: str = ""
 
 
 def scrape_luckia(
@@ -269,7 +284,9 @@ def _capture_html(*, headless: bool, timeout_ms: int, url: str) -> str:
         If the landing page cannot be opened or no sport yields a coupon.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless, channel=BROWSER_CHANNEL)
+        browser = playwright.chromium.launch(
+            headless=headless, channel=BROWSER_CHANNEL, args=IMAGE_FREE_ARGUMENTS
+        )
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,
@@ -401,6 +418,8 @@ class CouponWalk:
         self._parts: list[str] = []
         self._catalogue: dict[str, str] = {}
         self._routes: dict[str, list[CompetitionRoute]] = {}
+        self._menu: set[str] = set()
+        self._captured_nodes: set[str] = set()
 
     @property
     def parts(self) -> list[str]:
@@ -441,13 +460,44 @@ class CouponWalk:
         ----
         Competition routes are learned from every coupon's own sidebar, so a
         sport whose page never rendered is still walked once another sport has
-        published its routes.
+        published its routes. A sport the parser drops, and a page whose hub the
+        app does not list, are left before a coupon is asked for, so neither
+        spends a request or the rest that follows one.
         """
+        if not is_sport_of_interest(resolve_sport(slug)):
+            return
         if not _goto(self._page, sport_url, self._timeout_ms):
+            return
+        if self._is_unlisted(resolve_sport(slug)):
             return
         self._capture_current(slug, "", "")
         self.capture_competitions(resolve_sport(slug))
         self._page.wait_for_timeout(PAGE_PAUSE_MS)
+
+    def _is_unlisted(self, sport: str) -> bool:
+        """
+        Tell whether the open sport page embeds a hub the app does not have.
+
+        Parameters
+        ----------
+        sport : str
+            Normalized sport identifier of the open page.
+
+        Returns
+        -------
+        bool
+            True when the app's menu lists neither the hub nor a competition.
+
+        Note
+        ----
+        The site keeps pages for sports that are out of season, and the app
+        answers their hubs with its home page or an empty coupon. While the menu
+        or the page's own hub is unknown, the page is walked as usual.
+        """
+        if not self._menu or self._routes.get(sport):
+            return False
+        nodes = _page_nodes(self._page)
+        return bool(nodes) and nodes.isdisjoint(self._menu)
 
     def capture_competitions(self, sport: str) -> None:
         """
@@ -457,8 +507,15 @@ class CouponWalk:
         ----------
         sport : str
             Normalized sport identifier whose competitions are walked.
+
+        Note
+        ----
+        A sport page can embed one competition as its hub, as boxing does, and
+        that competition is not asked for a second time.
         """
         for route in self._routes.get(sport, [])[:MAX_COMPETITIONS_PER_SPORT]:
+            if _route_node(route.uri) in self._captured_nodes:
+                continue
             self._capture_current(sport, route.uri, route.label)
 
     def capture_remaining_sports(self, walked: set[str]) -> None:
@@ -474,13 +531,14 @@ class CouponWalk:
         ----
         The sportsbook lists a few sports, such as darts, that the marketing site
         publishes no landing page for; their competitions are still reachable
-        from the routes the app itself put in the sidebar.
+        from the routes the app itself put in the sidebar. No coupon is asked for
+        after the last of them, so the walk ends without another rest.
         """
         for sport in sorted(self._routes):
             if sport in walked or sport == EVENT_ROUTE_SLUG:
                 continue
-            self.capture_competitions(sport)
-        self._page.wait_for_timeout(PAGE_PAUSE_MS)
+            if is_sport_of_interest(sport):
+                self.capture_competitions(sport)
 
     def _capture_current(self, slug: str, route: str, competition: str) -> bool:
         """
@@ -528,6 +586,9 @@ class CouponWalk:
         """
         for bet_type, label in read.catalogue.items():
             self._catalogue.setdefault(bet_type, label)
+        self._menu.update(read.menu)
+        if read.rows and read.node:
+            self._captured_nodes.add(read.node)
         for slug, routes in read.routes.items():
             if slug == EVENT_ROUTE_SLUG:
                 continue
@@ -649,7 +710,48 @@ def _mark_coupon(frame: Frame, slug: str, route: str, competition: str) -> Coupo
             slug: [CompetitionRoute(uri=item[0], label=item[1]) for item in routes]
             for slug, routes in (payload.get("routes") or {}).items()
         },
+        menu=frozenset(filter(None, map(_route_node, payload.get("menu") or []))),
+        node=_route_node(frame.url),
     )
+
+
+def _route_node(route: str) -> str:
+    """
+    Read the node identifier that closes one sportsbook route.
+
+    Parameters
+    ----------
+    route : str
+        Sportsbook route or absolute URL.
+
+    Returns
+    -------
+    str
+        Node identifier, or an empty string when the route names none.
+    """
+    match = NODE_ROUTE_PATTERN.search(route)
+    return match.group("node") if match else ""
+
+
+def _page_nodes(page: Page) -> set[str]:
+    """
+    Read the hub identifiers the open sport page declares.
+
+    Parameters
+    ----------
+    page : Page
+        Sport page that embeds the app.
+
+    Returns
+    -------
+    set[str]
+        Node identifiers, empty when the page declares none or is unreadable.
+    """
+    try:
+        html = page.content()
+    except PlaywrightError:
+        return set()
+    return {match.group("node") for match in NODE_ROUTE_PATTERN.finditer(html)}
 
 
 def _point_frame(page: Page, route: str) -> None:
@@ -850,6 +952,8 @@ MARK_COUPON_SCRIPT = """
         const known = routes[slug] || (routes[slug] = []);
         if (!known.some(item => item[0] === route)) known.push([route, label]);
     });
+    const menu = [...document.querySelectorAll('a[class*="c-sport-navigation__item"]')]
+        .map(link => link.getAttribute('href') || '');
     const rows = [];
     document.querySelectorAll('.lp-event.event-layout').forEach(row => {
         if (!row.querySelector('[data-bettypeid]')) return;
@@ -871,7 +975,7 @@ MARK_COUPON_SCRIPT = """
         row.querySelectorAll('[data-bettypeid]').forEach(group => wrapper.appendChild(copyPicks(group)));
         rows.push(wrapper.outerHTML);
     });
-    return {rows, catalogue, routes};
+    return {rows, catalogue, routes, menu};
 }
 """
 

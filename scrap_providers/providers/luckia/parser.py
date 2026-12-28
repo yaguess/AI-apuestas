@@ -17,23 +17,23 @@ Provider market label                             Declared pick roles    Market
 ================================================  =====================  =============
 ``1X2``                                           ``1`` / ``X`` / ``2``  ``1X2``
 ``Ganador``                                       ``1`` / ``2``          ``moneyline``
-``Ganador del partido (incl. prÃ³rroga)``           ``1`` / ``2``          ``moneyline``
-``Ganador (incl. prÃ³rroga y penaltis)``            ``1`` / ``2``          ``moneyline``
+``Ganador del partido (incl. prórroga)``          ``1`` / ``2``          ``moneyline``
+``Ganador (incl. prórroga y penaltis)``           ``1`` / ``2``          ``moneyline``
 ================================================  =====================  =============
 
 The label comes from the coupon's own market selector, and it is what makes a
 market's identity unambiguous: the operator reuses one bet-type identifier under
 different labels, and it publishes markets whose runners look exactly like a
 result while paying differently. ``1X2 - 2UP (Pago anticipado)``,
-``1X2 - 1UP (Pago anticipado)``, ``1X2 - HÃ¡ndicap``, ``1X2 de los primeros 10
+``1X2 - 1UP (Pago anticipado)``, ``1X2 - Hándicap``, ``1X2 de los primeros 10
 minutos del partido``, ``Doble oportunidad``, and ``Ganador sin empate`` all
 render participant/draw/participant or participant/participant runners, so each
 of them is rejected here by its own label instead of by its shape.
 
 A sport can declare more than one whole-match result, because a period-limited
-result and a result extended into extra time are both published for it; the
-whole-match winner is then preferred, and a row whose preferred result is not
-fully priced is skipped rather than served from another market.
+result and a result extended into extra time are both published for it; one
+``1X2`` and one ``moneyline`` are then read, and a row with a declared result
+that is not fully priced is skipped rather than served from another market.
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ from ...common_functions.constants import (
     SELECTIONS_2WAY,
 )
 from ...common_functions.models import Quote
+from ...common_functions.sports import SPORTS_OF_INTEREST, is_sport_of_interest
 from .errors import LuckiaError, LuckiaParseError
 from .storage import PROVIDER, append_quotes
 
@@ -146,16 +147,9 @@ PRICE_SELECTOR = ".lp-event__pick-content"
 RESULT_MARKETS = {
     "1x2": (MARKET_1X2, SELECTIONS_1X2),
     "ganador": (MARKET_MONEYLINE, SELECTIONS_2WAY),
-    "ganador del partido (incl. prÃ³rroga)": (MARKET_MONEYLINE, SELECTIONS_2WAY),
-    "ganador (incl. prÃ³rroga y penaltis)": (MARKET_MONEYLINE, SELECTIONS_2WAY),
+    "ganador del partido (incl. prórroga)": (MARKET_MONEYLINE, SELECTIONS_2WAY),
+    "ganador (incl. prórroga y penaltis)": (MARKET_MONEYLINE, SELECTIONS_2WAY),
 }
-
-# What: Precedence of the modelled markets within one row.
-# Business rule: A sport can publish a period-limited result and a whole-match
-# winner at once, and the winner is the whole match; the lower rank wins when a
-# row declares both.
-# Format: Dict of market identifier to integer rank.
-MARKET_PREFERENCE = {MARKET_MONEYLINE: 0, MARKET_1X2: 1}
 
 # What: Pattern of a pre-match kickoff label.
 # Business rule: The provider prints a day label and, once the kickoff hour is
@@ -281,14 +275,17 @@ def resolve_sport(slug: str) -> str:
     Note
     ----
     Unknown slugs become a slug rather than a bare ``unknown``, so a sport the
-    provider adds stays distinguishable instead of hiding among the rest.
+    provider adds stays distinguishable instead of hiding among the rest. A slug
+    that spells a sport in scope with hyphens takes that sport's identifier.
     """
     name = _clean_text(slug).lower()
     if not name:
         return "unknown"
     if name in SPORT_BY_SLUG:
         return SPORT_BY_SLUG[name]
-    return "-".join(part for part in name.replace("/", " ").split() if part) or "unknown"
+    derived = "-".join(part for part in name.replace("/", " ").split() if part) or "unknown"
+    identifier = derived.replace("-", "_")
+    return identifier if identifier in SPORTS_OF_INTEREST else derived
 
 
 def parse_captured_events(
@@ -501,12 +498,12 @@ def _declared_shape(group: Tag, catalogue: dict[str, str]) -> Market | None:
     return RESULT_MARKETS.get(_clean_text(catalogue.get(bet_type, "")).casefold())
 
 
-def _result_market(
+def _result_markets(
     row: Tag,
     catalogue: dict[str, str],
-) -> tuple[str, tuple[tuple[str, str], ...], list[Decimal]] | None:
+) -> list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]]:
     """
-    Read the priced whole-match result of one event row.
+    Read the priced three-way and two-way results of one event row.
 
     Parameters
     ----------
@@ -517,21 +514,20 @@ def _result_market(
 
     Returns
     -------
-    tuple[str, tuple[tuple[str, str], ...], list[Decimal]] or None
-        Market identifier, its selections, and one price per selection, or None
-        when the row declares no result market.
+    list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]]
+        Market identifier, its selections, and one price per selection, at most
+        once per market and empty when the row declares no result market.
     """
-    candidates = _priced_results(row, catalogue)
-    if not candidates:
-        return None
-    _, market_name, selections, prices = min(candidates, key=lambda item: item[0])
-    return market_name, selections, prices
+    results: dict[str, tuple[str, tuple[tuple[str, str], ...], list[Decimal]]] = {}
+    for result in _priced_results(row, catalogue) or []:
+        results.setdefault(result[0], result)
+    return list(results.values())
 
 
 def _priced_results(
     row: Tag,
     catalogue: dict[str, str],
-) -> list[tuple[int, str, tuple[tuple[str, str], ...], list[Decimal]]] | None:
+) -> list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]] | None:
     """
     Collect every priced whole-match result one event row declares.
 
@@ -544,9 +540,9 @@ def _priced_results(
 
     Returns
     -------
-    list[tuple[int, str, tuple[tuple[str, str], ...], list[Decimal]]] or None
-        Preference rank, market, selections, and prices per declared result, or
-        None when a declared result does not match its own declaration.
+    list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]] or None
+        Market, selections, and prices per declared result, or None when a
+        declared result does not match its own declaration.
 
     Note
     ----
@@ -554,7 +550,7 @@ def _priced_results(
     coupon caught mid-update is skipped instead of being served from another
     market that renders the same runners.
     """
-    candidates: list[tuple[int, str, tuple[tuple[str, str], ...], list[Decimal]]] = []
+    candidates: list[tuple[str, tuple[tuple[str, str], ...], list[Decimal]]] = []
     for group in row.select(MARKET_GROUP_SELECTOR):
         shape = _declared_shape(group, catalogue)
         if shape is None:
@@ -563,7 +559,7 @@ def _priced_results(
         prices = _complete_prices(group, selections)
         if prices is None:
             return None
-        candidates.append((MARKET_PREFERENCE[market_name], market_name, selections, prices))
+        candidates.append((market_name, selections, prices))
     return candidates
 
 
@@ -758,7 +754,7 @@ def _event_quotes(
     raw_file: str,
 ) -> list[Quote]:
     """
-    Extract the result-market quotes of one captured event row.
+    Extract the quotes of every result market of one captured event row.
 
     Parameters
     ----------
@@ -776,15 +772,18 @@ def _event_quotes(
     Returns
     -------
     list[Quote]
-        Quotes for the row's result market, empty when it declares none.
+        Quotes for the row's result markets, empty when it declares none or
+        when its sport is out of scope.
 
     Raises
     ------
     LuckiaParseError
         If a row declaring a result market does not name two participants.
     """
-    priced = _result_market(row, catalogue)
-    if priced is None:
+    if not is_sport_of_interest(resolve_sport(_clean_text(row.get(SPORT_ATTRIBUTE)))):
+        return []
+    results = _result_markets(row, catalogue)
+    if not results:
         return []
     context = _event_context(
         row,
@@ -794,7 +793,7 @@ def _event_quotes(
     )
     if context is None:
         return []
-    return _build_quotes(context, *priced)
+    return [quote for result in results for quote in _build_quotes(context, *result)]
 
 
 def _build_quotes(

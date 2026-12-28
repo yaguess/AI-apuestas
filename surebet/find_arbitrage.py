@@ -13,9 +13,11 @@ import unicodedata
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Iterable
+from typing import Collection, Iterable
 
+from scrap_providers.common_functions.console import configure_console
 from surebet.calc import rounded_stakes
+from surebet.event_details import event_lines, site_details
 
 # What: Total amount split across the outcomes of each opportunity.
 # Business rule: Stakes are suggested per 100 euros and never use more than one
@@ -180,7 +182,7 @@ def usable_quote_key(record: dict) -> tuple | None:
     Returns
     -------
     tuple | None
-        Provider/event/selection key, or None for unusable records.
+        Provider/event/market/selection key, or None for unusable records.
     """
     market = str(record.get("market", ""))
     selection = str(record.get("selection", ""))
@@ -206,18 +208,22 @@ def usable_quote_key(record: dict) -> tuple | None:
         home,
         away,
         str(record.get("provider", "")),
+        market,
         selection,
     )
 
 
-def latest_quotes(data_dir: Path) -> list[dict]:
+def latest_quotes(data_dir: Path, providers: Collection[str] | None = None) -> list[dict]:
     """
-    Load the latest quote for each event/provider/selection.
+    Load the latest quote for each event/provider/market/selection.
 
     Parameters
     ----------
     data_dir : Path
         Quote and raw capture root.
+    providers : Collection[str] or None
+        Providers whose quote files are read, or None for all. Files of captures
+        still running must be left out because they may be half written.
 
     Returns
     -------
@@ -226,6 +232,8 @@ def latest_quotes(data_dir: Path) -> list[dict]:
     """
     latest: dict[tuple, dict] = {}
     for path in quote_files(data_dir):
+        if providers is not None and path.stem not in providers:
+            continue
         for record in read_file(path):
             key = usable_quote_key(record)
             if key is None:
@@ -261,9 +269,35 @@ def event_quotes(quotes: Iterable[dict]) -> dict[tuple, list[dict]]:
     return grouped
 
 
+def involved_sites(records: Iterable[dict]) -> list[dict]:
+    """
+    Describe the match as listed by each site behind the best odds.
+
+    Parameters
+    ----------
+    records : Iterable[dict]
+        Quote chosen for each outcome.
+
+    Returns
+    -------
+    list[dict]
+        League and kickoff details, once per provider.
+    """
+    sites: dict[str, dict] = {}
+    for record in records:
+        captured = capture_timestamp(record)
+        if captured.year > datetime.min.year:
+            captured = captured.astimezone()
+        details = site_details(record, captured)
+        sites.setdefault(details["provider"], details)
+    return list(sites.values())
+
+
 def opportunity_for_event(event: tuple, records: list[dict]) -> dict | None:
     """
     Build an opportunity for one event if a cross-provider arb exists.
+
+    Arbitrages that stop being profitable with one-decimal stakes are dropped.
 
     Parameters
     ----------
@@ -280,7 +314,7 @@ def opportunity_for_event(event: tuple, records: list[dict]) -> dict | None:
     sport, home, away, market = event
     selections = ("home", "draw", "away") if market == "1X2" else ("home", "away")
     best: dict[str, tuple[Decimal, str]] = {}
-    captured: dict[str, datetime] = {}
+    chosen: dict[str, dict] = {}
     providers: set[str] = set()
     for record in records:
         selection = str(record.get("selection", ""))
@@ -291,7 +325,7 @@ def opportunity_for_event(event: tuple, records: list[dict]) -> dict | None:
         providers.add(provider)
         if selection not in best or odds > best[selection][0]:
             best[selection] = (odds, provider)
-            captured[selection] = capture_timestamp(record)
+            chosen[selection] = record
     if set(best) != set(selections) or len(providers) < 2:
         return None
     implied_sum = sum(
@@ -299,6 +333,11 @@ def opportunity_for_event(event: tuple, records: list[dict]) -> dict | None:
         Decimal(0),
     )
     if implied_sum >= Decimal(1):
+        return None
+    _, payout = rounded_stakes(
+        {selection: best[selection][0] for selection in selections}, TOTAL_STAKE
+    )
+    if payout <= TOTAL_STAKE:
         return None
     return {
         "sport": sport,
@@ -308,7 +347,8 @@ def opportunity_for_event(event: tuple, records: list[dict]) -> dict | None:
         "implied_sum": implied_sum,
         "gross_roi": Decimal(1) / implied_sum - Decimal(1),
         "best": best,
-        "oldest_capture": min(captured.values()),
+        "oldest_capture": min(capture_timestamp(record) for record in chosen.values()),
+        "sites": involved_sites(chosen[selection] for selection in selections),
     }
 
 
@@ -364,6 +404,8 @@ def print_opportunities(opportunities: list[dict]) -> None:
             f"with these bets: {TOTAL_STAKE} EUR returns at least {payout:.2f} EUR "
             f"({(payout / TOTAL_STAKE - 1) * 100:+.2f}%)"
         )
+        for line in event_lines(opportunity["sites"]):
+            print(f"    {line}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -414,6 +456,7 @@ def json_opportunity(opportunity: dict) -> dict:
             for selection, (odds, provider) in opportunity["best"].items()
         },
         "oldest_capture": opportunity["oldest_capture"].isoformat(),
+        "sites": opportunity["sites"],
     }
 
 
@@ -426,6 +469,7 @@ def main() -> int:
     int
         Zero after successful analysis.
     """
+    configure_console()
     args = build_parser().parse_args()
     opportunities = find_opportunities(latest_quotes(args.data_dir))
     if args.json:

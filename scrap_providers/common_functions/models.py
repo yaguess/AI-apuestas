@@ -47,6 +47,8 @@ class Quote:
         UTC capture timestamp.
     raw_file : str
         Relative or absolute path to the source capture.
+    event_url : str or None
+        Provider page of this match, when the provider publishes a link to it.
     """
 
     provider: str
@@ -65,6 +67,7 @@ class Quote:
     source_url: str
     captured_at: datetime
     raw_file: str
+    event_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """

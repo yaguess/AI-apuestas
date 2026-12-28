@@ -59,3 +59,8 @@ USER_AGENT = (
 # Business rule: Navigation and DOM waits use the same budget in every provider.
 # Units: Milliseconds.
 DEFAULT_TIMEOUT_MS = 45_000
+
+# What: CSS selector for the link from an event row to its match page.
+# Business rule: Alerts link straight to the match so a bet is placed quickly.
+# Format: CSS type-and-attribute selector.
+ROW_LINK_SELECTOR = "a[href]"

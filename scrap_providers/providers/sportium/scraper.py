@@ -20,7 +20,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-from ...common_functions.browser import skip_heavy_resources
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import SportiumError
 from .parser import (
@@ -242,7 +242,7 @@ def _capture_html(
         Combined rendered HTML and the final URL reached.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 locale=BROWSER_LOCALE,
@@ -250,7 +250,6 @@ def _capture_html(
                 user_agent=USER_AGENT,
                 viewport={"width": 1440, "height": 1400},
             )
-            skip_heavy_resources(context)
             page = context.new_page()
             page.set_default_timeout(timeout_ms)
             return _capture_pages(page, url, timeout_ms, max_per_sport), page.url

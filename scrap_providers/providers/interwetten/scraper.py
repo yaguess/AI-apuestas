@@ -30,6 +30,7 @@ from playwright.sync_api import BrowserContext, Page
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from ...common_functions.browser import IMAGE_FREE_ARGUMENTS
 from ...common_functions.constants import DEFAULT_TIMEOUT_MS, USER_AGENT
 from .errors import InterwettenError
 from .parser import LEAGUES_SECTION
@@ -77,30 +78,54 @@ CAPTURE_CONTEXT_SETTINGS = {"locale": "es-ES", "timezone_id": "Europe/Madrid"}
 # Format: Dict with the pixel width and height of the page.
 COUPON_VIEWPORT = {"width": 1440, "height": 1200}
 
-# What: Settling time after the sportsbook opens.
-# Business rule: The competition navigation is rendered after the shell, so the
-# capture waits once instead of polling for links.
+# What: Longest wait for the competition navigation after the page opens.
+# Business rule: The navigation normally arrives with the document itself; a slow
+# page still gets this long to show it.
 # Units: Milliseconds.
 LANDING_SETTLE_MS = 9_000
+
+# What: Pause between two reads of the competition navigation.
+# Business rule: Short enough to move on as soon as the navigation is complete.
+# Units: Milliseconds.
+NAVIGATION_POLL_MS = 500
+
+# What: Equal consecutive reads that mean the navigation is complete.
+# Business rule: A navigation still being filled must not be taken as the whole
+# programme, so its competitions have to stay unchanged for about a second.
+# Units: Count of reads.
+NAVIGATION_STABLE_READS = 3
+
+# What: Competition documents requested at the same time.
+# Business rule: A page normally requests a few documents side by side; staying
+# at that level shortens the walk without a burst of requests.
+# Units: Count of requests.
+PARALLEL_REQUESTS = 4
 
 # What: Script asking the page for every competition document.
 # Business rule: The endpoint refuses a request made outside the rendered page,
 # so the documents are fetched with the page's own session and credentials.
-# Format: JavaScript source evaluated in the page with a list of URLs.
+# Format: JavaScript source evaluated in the page with a list of URLs and the
+# number of simultaneous requests; answers keep the order of the URLs.
 _COMPETITION_FETCH_SCRIPT = """
-async (urls) => {
-  const documents = [];
-  for (const url of urls) {
-    try {
-      const response = await fetch(url, {
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
-      });
-      documents.push({ url: url, status: response.status, body: await response.text() });
-    } catch (error) {
-      documents.push({ url: url, status: 0, body: '' });
+async ([urls, parallel]) => {
+  const documents = new Array(urls.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < urls.length) {
+      const index = next++;
+      const url = urls[index];
+      try {
+        const response = await fetch(url, {
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        });
+        documents[index] = { url: url, status: response.status, body: await response.text() };
+      } catch (error) {
+        documents[index] = { url: url, status: 0, body: '' };
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: parallel }, worker));
   return documents;
 }
 """
@@ -177,7 +202,7 @@ def _capture_payload(*, headless: bool, timeout_ms: int, url: str) -> str:
         If the sportsbook cannot be opened or no competition answers.
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
+        browser = playwright.chromium.launch(headless=headless, args=IMAGE_FREE_ARGUMENTS)
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,
@@ -217,7 +242,7 @@ def _capture_competitions(context: BrowserContext, url: str, timeout_ms: int) ->
     page.set_default_timeout(timeout_ms)
     try:
         _open_sportsbook(page, url, timeout_ms)
-        league_ids = _league_ids(page)
+        league_ids = _settled_league_ids(page)
         if not league_ids:
             raise InterwettenScrapeError("No public competition routes were discovered")
         documents = _league_documents(page, league_ids)
@@ -230,7 +255,7 @@ def _capture_competitions(context: BrowserContext, url: str, timeout_ms: int) ->
 
 def _open_sportsbook(page: Page, url: str, timeout_ms: int) -> None:
     """
-    Open the sportsbook and let its competition navigation render.
+    Open the sportsbook.
 
     Parameters
     ----------
@@ -252,7 +277,33 @@ def _open_sportsbook(page: Page, url: str, timeout_ms: int) -> None:
         raise InterwettenScrapeError(
             f"Could not open the Interwetten sportsbook {url}: {exc}"
         ) from exc
-    page.wait_for_timeout(LANDING_SETTLE_MS)
+
+
+def _settled_league_ids(page: Page) -> list[str]:
+    """
+    Read the declared competitions once the navigation stops changing.
+
+    Parameters
+    ----------
+    page : Page
+        Page holding the competition navigation.
+
+    Returns
+    -------
+    list[str]
+        Provider competition identifiers in navigation order, as last read when
+        the navigation settled or the longest wait ran out.
+    """
+    league_ids = _league_ids(page)
+    equal_reads = 1
+    for _ in range(LANDING_SETTLE_MS // NAVIGATION_POLL_MS):
+        if league_ids and equal_reads >= NAVIGATION_STABLE_READS:
+            break
+        page.wait_for_timeout(NAVIGATION_POLL_MS)
+        latest = _league_ids(page)
+        equal_reads = equal_reads + 1 if latest == league_ids else 1
+        league_ids = latest
+    return league_ids
 
 
 def _league_ids(page: Page) -> list[str]:
@@ -307,7 +358,7 @@ def _league_documents(page: Page, league_ids: list[str]) -> dict[str, Any]:
     a competition is skipped so the remaining ones are still captured.
     """
     urls = [_league_url(league_id) for league_id in league_ids]
-    answers = page.evaluate(_COMPETITION_FETCH_SCRIPT, urls)
+    answers = page.evaluate(_COMPETITION_FETCH_SCRIPT, [urls, PARALLEL_REQUESTS])
     documents: dict[str, Any] = {}
     for league_id, answer in zip(league_ids, answers, strict=True):
         document = _document_of(answer)

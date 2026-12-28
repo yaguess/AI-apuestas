@@ -34,7 +34,9 @@ from ...common_functions.constants import (
     MARKET_1X2,
     MARKET_MONEYLINE,
 )
+from ...common_functions.links import event_page_url
 from ...common_functions.models import Quote
+from ...common_functions.sports import is_sport_of_interest
 from .errors import OlybetError, OlybetParseError
 from .storage import PROVIDER, append_quotes
 
@@ -176,6 +178,8 @@ class _EventContext(NamedTuple):
         UTC capture timestamp.
     raw_file : str
         Source capture path.
+    event_url : str or None
+        Provider page of the match, when the event links to it.
     """
 
     sport: str
@@ -188,6 +192,7 @@ class _EventContext(NamedTuple):
     source_url: str
     captured_at: datetime
     raw_file: str
+    event_url: str | None
 
 
 class _CaptureContext(NamedTuple):
@@ -413,7 +418,7 @@ def _payload_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _event_quotes(event: dict[str, Any], capture: _CaptureContext) -> list[Quote]:
     """
-    Build the quotes of one event's full-match result market.
+    Build the quotes of one event's full-match result markets.
 
     Parameters
     ----------
@@ -425,8 +430,9 @@ def _event_quotes(event: dict[str, Any], capture: _CaptureContext) -> list[Quote
     Returns
     -------
     list[Quote]
-        Quotes for the event's result market, or an empty list when the event is
-        not a pre-match head-to-head offering a fully priced result.
+        Quotes for the event's result markets, or an empty list when the event is
+        not a pre-match head-to-head offering a fully priced result in a sport
+        the project covers.
 
     Note
     ----
@@ -439,11 +445,11 @@ def _event_quotes(event: dict[str, Any], capture: _CaptureContext) -> list[Quote
     if participants is None:
         return []
     home_team, away_team = participants
-    selections = _result_selections(event, home_team, away_team)
-    if selections is None:
-        return []
     context = _event_context(event, home_team, away_team, capture)
-    return _market_quotes(selections, context)
+    if not is_sport_of_interest(context.sport):
+        return []
+    markets = _result_selections(event, home_team, away_team)
+    return [quote for selections in markets for quote in _market_quotes(selections, context)]
 
 
 def _is_prematch(event: dict[str, Any]) -> bool:
@@ -518,9 +524,9 @@ def _result_selections(
     event: dict[str, Any],
     home_team: str,
     away_team: str,
-) -> list[dict[str, Any]] | None:
+) -> list[list[dict[str, Any]]]:
     """
-    Select the priced selections of an event's full-match result market.
+    Select the priced selections of an event's full-match result markets.
 
     Parameters
     ----------
@@ -533,24 +539,25 @@ def _result_selections(
 
     Returns
     -------
-    list[dict[str, Any]] or None
-        Selections in provider order, or None when the event offers no fully
-        priced full-match result.
+    list[list[dict[str, Any]]]
+        Selections in provider order, at most one entry for the three-way result
+        and one for the two-way result.
 
     Note
     ----
-    When several markets qualify, the lowest provider order wins, which is the
-    plain result the coupon shows first.
+    When several markets with the same outcomes qualify, the lowest provider
+    order wins, which is the plain result the coupon shows first.
     """
     candidates: list[tuple[int, list[dict[str, Any]]]] = []
     for market in event.get("markets") or []:
         selections = _market_selections(market, home_team, away_team)
         if selections is not None:
             candidates.append((_market_order(market), selections))
-    if not candidates:
-        return None
     candidates.sort(key=lambda candidate: candidate[0])
-    return candidates[0][1]
+    by_outcomes: dict[int, list[dict[str, Any]]] = {}
+    for _, selections in candidates:
+        by_outcomes.setdefault(len(selections), selections)
+    return list(by_outcomes.values())
 
 
 def _market_order(market: dict[str, Any]) -> int:
@@ -759,6 +766,7 @@ def _event_context(
         source_url=capture.source_url,
         captured_at=capture.captured_at,
         raw_file=capture.raw_file,
+        event_url=event_page_url(capture.source_url, event.get("url")),
     )
 
 
@@ -802,6 +810,7 @@ def _market_quotes(
                 source_url=context.source_url,
                 captured_at=context.captured_at,
                 raw_file=context.raw_file,
+                event_url=context.event_url,
             )
         )
     return quotes

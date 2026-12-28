@@ -1,8 +1,10 @@
 """Parse result markets from Bet365 homepage sport tabs.
 
-Every market shares the same row markup (``div.cpr-07`` with ``span.cpr-d7``
-participants and ``span[data-content]`` prices). The section header decides
-which market it is and how many prices to read:
+Bet365 regenerates its CSS class names, so nothing here depends on them. In a
+``section``, a child holding a ``footer`` is an event row and any other child is
+a header. A row is a participants block followed by its price columns
+(``span[data-content]``). The header above a row decides its date, which market
+it is and how many prices to read:
 
 ===============  ==============  =======  ==========
 Header           Market          Prices   Taken
@@ -17,6 +19,7 @@ they need a line value the schema does not model.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -56,6 +59,14 @@ SELECTIONS_2WAY = (("home", "1"), ("away", "2"))
 
 _GRID_LINE_RESULT_LABEL = "linea de dinero"
 _GRID_WIN_RESULT_LABEL = "ganara"
+_GRID_COLUMNS = 3
+_START_TIME = re.compile(r"\d{1,2}:\d{2}")
+
+# What: Row-footer link labels that are not a competition name.
+# Business rule: The footer shows the competition next to these links, and they
+# must never be stored as the competition.
+# Format: Set of exact Spanish labels.
+FOOTER_LINK_LABELS = {"Estadísticas"}
 
 # What: Bet365 tab-name to normalized sport mapping.
 # Business rule: Exact tab names map to stable, provider-independent sport identifiers.
@@ -64,6 +75,7 @@ SPORT_BY_TAB = {
     # Football and its competitions
     "Fútbol": "football",
     "La Liga": "football",
+    "Premier League": "football",
     "Copa del Rey": "football",
     "Conference League": "football",
     "UEFA Champions League": "football",
@@ -72,6 +84,7 @@ SPORT_BY_TAB = {
     # Basketball
     "Baloncesto": "basketball",
     "Euroliga": "basketball",
+    "Liga ACB": "basketball",
     "NBA": "basketball",
     # Racket sports
     "Tenis": "tennis",
@@ -99,6 +112,7 @@ SPORT_BY_TAB = {
     "Voleibol": "volleyball",
     "Hockey": "hockey",
     "Hockey sobre hielo": "ice_hockey",
+    "NHL": "ice_hockey",
     "Béisbol": "baseball",
     "Críquet": "cricket",
     "Lacrosse": "lacrosse",
@@ -197,12 +211,115 @@ def _clean_text(value: str | None) -> str:
     return " ".join((value or "").split())
 
 
-def _direct_child_rows(section: Tag) -> list[Tag]:
-    return [
-        child
-        for child in section.find_all("div", recursive=False)
-        if "cpr-07" in child.get("class", [])
-    ]
+def _is_event_row(node: Tag) -> bool:
+    """
+    Tell an event row from a header inside a section.
+
+    Parameters
+    ----------
+    node : bs4.element.Tag
+        Direct child of a section.
+
+    Returns
+    -------
+    bool
+        True when the node holds the footer every event row has.
+    """
+    return node.find("footer") is not None
+
+
+def _row_blocks(row: Tag) -> list[Tag]:
+    """
+    Split a row into its participants block and price columns.
+
+    Parameters
+    ----------
+    row : bs4.element.Tag
+        Event row.
+
+    Returns
+    -------
+    list[bs4.element.Tag]
+        Participants block first, then one element per price column.
+    """
+    node = row
+    while True:
+        blocks = [
+            child
+            for child in node.find_all(recursive=False)
+            if child.name != "footer" and not _is_event_row(child)
+        ]
+        if len(blocks) != 1:
+            return blocks
+        node = blocks[0]
+
+
+def _price_nodes(block: Tag) -> list[Tag]:
+    """
+    List the price elements of one row block.
+
+    Parameters
+    ----------
+    block : bs4.element.Tag
+        Price column, or the price element itself.
+
+    Returns
+    -------
+    list[bs4.element.Tag]
+        Price elements in display order.
+    """
+    return [block] if block.has_attr("data-content") else block.select("span[data-content]")
+
+
+def _market_prices(columns: list[Tag], odds_column: int | None) -> list[Tag]:
+    """
+    Select the prices that belong to the result market.
+
+    Parameters
+    ----------
+    columns : list[bs4.element.Tag]
+        Row blocks that follow the participants.
+    odds_column : int or None
+        Result-column index in a grid coupon, or None when every price counts.
+
+    Returns
+    -------
+    list[bs4.element.Tag]
+        Result-market prices; empty when the grid layout is not recognized.
+    """
+    if odds_column is not None and len(columns) == _GRID_COLUMNS:
+        return _price_nodes(columns[odds_column])
+    prices = [node for column in columns for node in _price_nodes(column)]
+    if odds_column is None:
+        return prices
+    per_column = len(SELECTIONS_2WAY)
+    if len(prices) != _GRID_COLUMNS * per_column:
+        return []
+    return prices[odds_column * per_column:(odds_column + 1) * per_column]
+
+
+def _footer_details(row: Tag) -> tuple[str, str | None]:
+    """
+    Read the competition and start time shown under an event.
+
+    Parameters
+    ----------
+    row : bs4.element.Tag
+        Event row.
+
+    Returns
+    -------
+    tuple[str, str or None]
+        Competition, empty when not shown, and local start time.
+    """
+    texts = [_clean_text(text) for text in row.footer.stripped_strings]
+    start_time = next((text for text in texts if _START_TIME.fullmatch(text)), None)
+    spans = [_clean_text(node.get_text()) for node in row.footer.find_all("span")]
+    competition = next(
+        (text for text in spans if text and text != start_time and text not in FOOTER_LINK_LABELS),
+        "",
+    )
+    return competition, start_time
 
 
 def _parse_row(
@@ -218,39 +335,21 @@ def _parse_row(
     raw_file: str,
     odds_column: int | None = None,
 ) -> list[Quote]:
-    teams = [_clean_text(node.get_text()) for node in row.select("span.cpr-d7")]
-    if odds_column is None:
-        odds_nodes = row.select("span[data-content]")
-    else:
-        columns = row.select("div.cpr-7e")
-        if columns:
-            odds_nodes = (
-                columns[odds_column].select("span[data-content]")
-                if odds_column < len(columns)
-                else []
-            )
-        else:
-            flat_odds = row.select("span[data-content]")
-            odds_per_column = 2
-            start = odds_column * odds_per_column
-            odds_nodes = flat_odds[start:start + odds_per_column]
+    # No prices at all means the event is not currently offered.
+    if not row.select_one("span[data-content]"):
+        return []
+    participants, *columns = _row_blocks(row)
+    names = [_clean_text(node.get_text()) for node in participants.find_all("span")]
+    teams = [name for name in names if name]
     if len(teams) != 2:
         raise Bet365ParseError(f"Expected two participants; got {len(teams)}")
-    # Empty prices mean the event is not currently offered.
-    if not odds_nodes:
-        return []
+    odds_nodes = _market_prices(columns, odds_column)
     if len(odds_nodes) != len(selections):
         return []
 
     home, away = teams
-    if not home or not away:
-        raise Bet365ParseError("An event contains an empty participant name")
-
-    row_competition_node = row.select_one("span.cpr-51")
-    row_competition = _clean_text(row_competition_node.get_text()) if row_competition_node else ""
+    row_competition, event_time = _footer_details(row)
     competition = row_competition or competition
-    time_node = row.select_one("div.cpr-cd")
-    event_time = _clean_text(time_node.get_text()) if time_node else None
     event_name = f"{home} v {away}"
     quotes: list[Quote] = []
 
@@ -287,21 +386,28 @@ def _parse_row(
     return quotes
 
 
-def _section_market(section: Tag) -> tuple[str, tuple[tuple[str, str], ...]] | None:
-    """Classify a section by its header labels.
-
-    Returns the market name and its selections, or ``None`` when the section is
-    not a result market we model.
+def _header_market(
+    labels: list[str],
+) -> tuple[str, tuple[tuple[str, str], ...], int | None] | None:
     """
-    header = section.select_one("div.cpr-90")
-    if not header:
-        return None
-    labels = [_clean_text(node.get_text()) for node in header.select("span.ccu-a42f35")]
+    Classify the rows under a header by its labels.
+
+    Parameters
+    ----------
+    labels : list[str]
+        Header labels in display order.
+
+    Returns
+    -------
+    tuple[str, tuple[tuple[str, str], ...], int or None] or None
+        Market, selections and grid result column (None outside a grid), or
+        None when the header is not a result market we model.
+    """
     if labels[-3:] == ["1", "X", "2"]:
-        return MARKET_1X2, SELECTIONS_1X2
+        return MARKET_1X2, SELECTIONS_1X2, None
     if labels[-2:] == ["1", "2"]:
-        return MARKET_MONEYLINE, SELECTIONS_2WAY
-    return None
+        return MARKET_MONEYLINE, SELECTIONS_2WAY, None
+    return _grid_result_market(labels)
 
 
 def _normalize_label(value: str) -> str:
@@ -322,24 +428,20 @@ def _normalize_label(value: str) -> str:
     return "".join(char for char in decomposed if not unicodedata.combining(char)).lower()
 
 
-def _grid_result_market(section: Tag) -> tuple[str, tuple[tuple[str, str], ...], int] | None:
+def _grid_result_market(labels: list[str]) -> tuple[str, tuple[tuple[str, str], ...], int] | None:
     """
     Find a two-way result column in a grid coupon.
 
     Parameters
     ----------
-    section : bs4.element.Tag
-        Homepage section containing a grid coupon.
+    labels : list[str]
+        Grid coupon header labels in display order.
 
     Returns
     -------
     tuple[str, tuple[tuple[str, str], ...], int] or None
         Market, selections and result-column index, or None for unsupported grids.
     """
-    header = section.select_one("div.cpr-90")
-    if not header:
-        return None
-    labels = [_clean_text(node.get_text()) for node in header.select("span.ccu-a42f35")]
     if len(labels) < 4:
         return None
     market_labels = [_normalize_label(label) for label in labels[-3:]]
@@ -352,6 +454,30 @@ def _grid_result_market(section: Tag) -> tuple[str, tuple[tuple[str, str], ...],
         ):
             return MARKET_MONEYLINE, SELECTIONS_2WAY, index
     return None
+
+
+def _rows_with_labels(section: Tag) -> list[tuple[Tag, list[str]]]:
+    """
+    Pair every event row with the labels of the header above it.
+
+    Parameters
+    ----------
+    section : bs4.element.Tag
+        Homepage section with one header per date.
+
+    Returns
+    -------
+    list[tuple[bs4.element.Tag, list[str]]]
+        Event rows and their header labels; the first label is the date.
+    """
+    rows: list[tuple[Tag, list[str]]] = []
+    labels: list[str] = []
+    for child in section.find_all("div", recursive=False):
+        if _is_event_row(child):
+            rows.append((child, labels))
+        else:
+            labels = [_clean_text(text) for text in child.stripped_strings]
+    return rows
 
 
 def parse_homepage_markets(
@@ -403,19 +529,11 @@ def parse_homepage_markets(
         tab_name = _clean_text(pod.get("data-bet365-sport-tab"))
         sport = resolve_sport(tab_name)
         for section in pod.find_all("section"):
-            classified = _section_market(section)
-            odds_column = None
-            if classified is not None:
-                market, selections = classified
-            else:
-                grid = _grid_result_market(section)
-                if grid is None:
+            for row, labels in _rows_with_labels(section):
+                classified = _header_market(labels)
+                if classified is None:
                     continue
-                market, selections, odds_column = grid
-            rows = _direct_child_rows(section)
-            date_node = section.select_one("span.ccu-a42f35")
-            date_label = _clean_text(date_node.get_text()) if date_node else None
-            for row in rows:
+                market, selections, odds_column = classified
                 try:
                     quotes.extend(
                         _parse_row(
@@ -424,7 +542,7 @@ def parse_homepage_markets(
                             market=market,
                             selections=selections,
                             competition=competition,
-                            date_label=date_label,
+                            date_label=labels[0],
                             source_url=source_url,
                             captured_at=captured_at,
                             raw_file=raw_file,
